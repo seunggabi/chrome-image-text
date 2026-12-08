@@ -770,16 +770,20 @@ try {
     await page.mouse.move(p.x, p.y, { steps: 30 });
     await page.waitForTimeout(9000);
     const pageFrames = [];
+    const ourFrames = [];
     for (const f of page.frames()) {
       if (!f.url().startsWith(`chrome-extension://${EXT_ID}/`)) continue;
       const el = await f.frameElement().catch(() => null);
       const mine = el ? await el.evaluate((n) => !!n.dataset.mine).catch(() => false) : false;
-      if (mine) pageFrames.push(await f.evaluate(() => document.body.innerText.trim()).catch((e) => `ERR ${e.message}`));
+      const text = await f.evaluate(() => document.body.innerText.trim()).catch((e) => `ERR ${e.message}`);
+      (mine ? pageFrames : ourFrames).push(text);
     }
     const toast = await page.evaluate(() => (document.getElementById('__itx_toast') || {}).textContent || '');
-    const ok = pageFrames.length > 0 && pageFrames.every((t) => t === '') && (mode === 'race' || toast.includes('글자층을 띄울 수 없습니다'));
+    // 경합: 진짜 글자층은 글자를 받아야 함(결속이 통째로 고장 나도 '페이지 프레임이 비어 있음'만으로 통과하지 않게)
+    const ok = pageFrames.length > 0 && pageFrames.every((t) => t === '')
+      && (mode === 'race' ? ourFrames.some((t) => t.includes('드래그해서')) : toast.includes('글자층을 띄울 수 없습니다'));
     record(`[보안] 페이지가 글자층 프레임 주소로 자기 프레임을 띄워도 글자를 받지 못함(${mode === 'race' ? '경합' : '진짜 프레임 제거, 안내 표시'})`,
-      ok, JSON.stringify({ pageFrames, toast }));
+      ok, JSON.stringify({ pageFrames, ourFrames: ourFrames.map((t) => t.slice(0, 40)), toast }));
     await page.close();
   }
   {
