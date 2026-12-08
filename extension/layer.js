@@ -70,7 +70,10 @@
           gap.className = 'itx-gap';
           gap.textContent = ' ';
           const gw = Math.max(0, x - cursor);
-          Object.assign(gap.style, { width: `${gw}px`, height: `${height}px` });
+          // 단어와 같은 방식(scaleX + margin)으로 공백 하나를 사이 너비에 맞춥니다. 고정 너비 상자를 쓰면 공백 글자의
+          // 선택 영역이 옆 단어와 겹쳐 하이라이트가 진하게 겹쳐 보입니다.
+          const spaceW = measureCtx.measureText(' ').width || 1;
+          Object.assign(gap.style, { height: `${height}px`, transform: `scaleX(${gw / spaceW})`, marginRight: `${gw - spaceW}px` });
           div.appendChild(gap);
           cursor += gw;
         }

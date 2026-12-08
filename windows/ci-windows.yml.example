@@ -1,0 +1,75 @@
+# GitHub Actions에서 Windows host 자가 시험(windows/test.ps1)을 돌리는 workflow 초안입니다.
+# 쓰려면 .github/workflows/windows-host.yml 로 복사하세요.
+#
+# 주의
+# - windows-latest runner(Windows Server)에 한국어 OCR 언어가 없을 가능성이 큽니다. 그래서 먼저 설치를 시도하되
+#   실패해도 다음 단계로 넘어갑니다(continue-on-error). 한국어 엔진이 없으면 test.ps1이 한글 항목을 SKIP합니다.
+#   한국어까지 반드시 확인하려면 마지막 단계에 -RequireKorean을 붙이세요.
+# - Windows Server에서 Windows.Media.Ocr이 동작하는지, Add-WindowsCapability가 runner에서 Windows Update에
+#   닿는지는 확인하지 않았습니다. 첫 실행 로그를 보고 조정하세요.
+# - shell: powershell 은 Windows PowerShell 5.1입니다(host와 같은 런타임). pwsh(7)로 바꾸지 마세요.
+
+name: windows-host
+
+on:
+  push:
+    paths:
+      - 'windows/**'
+      - 'PROTOCOL.md'
+  workflow_dispatch:
+
+jobs:
+  self-test:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 설치된 OCR 언어 확인
+        shell: powershell
+        continue-on-error: true
+        run: |
+          Add-Type -AssemblyName System.Runtime.WindowsRuntime
+          $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+          [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | ForEach-Object { $_.LanguageTag }
+          Get-WindowsCapability -Online -Name 'Language.OCR*' | Where-Object State -eq 'Installed' | Select-Object Name, State
+
+      - name: OCR 언어 설치 시도(영어·한국어)
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 25
+        run: |
+          foreach ($name in @(
+              'Language.Basic~~~en-US~0.0.1.0', 'Language.OCR~~~en-US~0.0.1.0',
+              'Language.Basic~~~ko-KR~0.0.1.0', 'Language.OCR~~~ko-KR~0.0.1.0')) {
+            try {
+              Add-WindowsCapability -Online -Name $name | Out-Null
+              Write-Host "installed: $name"
+            } catch {
+              Write-Host "failed: $name - $($_.Exception.Message)"
+            }
+          }
+          Get-WindowsCapability -Online -Name 'Language.OCR*' | Where-Object State -eq 'Installed' | Select-Object Name, State
+
+      - name: host 자가 시험(저장소 사본)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File windows\test.ps1
+
+      - name: 설치 → 설치본 시험 → 삭제(레지스트리 코드 확인)
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File windows\install.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-ItemProperty 'HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.seunggabi.image_text'
+          powershell -NoProfile -ExecutionPolicy Bypass -File windows\test.ps1 -Installed
+          $testExit = $LASTEXITCODE
+          powershell -NoProfile -ExecutionPolicy Bypass -File windows\uninstall.ps1
+          if (Test-Path 'HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.seunggabi.image_text') { Write-Host '레지스트리 키가 남아 있습니다'; exit 1 }
+          exit $testExit
+
+      - name: host 로그
+        if: always()
+        shell: powershell
+        run: |
+          $log = Join-Path $env:LOCALAPPDATA 'chrome-image-text\host.log'
+          if (Test-Path $log) { Get-Content -Encoding UTF8 $log } else { Write-Host 'host.log 없음' }

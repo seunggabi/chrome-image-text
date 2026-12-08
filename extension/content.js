@@ -79,12 +79,13 @@
   }
 
   /**
-   * 우리가 만든 글자층 프레임인지. 컨테이너가 페이지 문서 안에 있어 페이지도 그 안에 자기 프레임을 넣을 수 있으므로
-   * DOM 위치가 아니라 직접 만든 프레임 목록으로 판단하고, 다른 곳으로 이동(navigate)된 적이 있으면 제외합니다.
+   * 우리가 만든 글자층 프레임인지(마우스 대상 판단용). 컨테이너가 페이지 문서 안에 있어 페이지도 그 안에 자기 프레임을
+   * 넣을 수 있으므로 DOM 위치가 아니라 직접 만든 프레임 목록으로 판단합니다. 화면 캡처 경로에서는 쓰지 않습니다
+   * (캡처할 때는 우리 글자층도 다른 문서로 취급).
    */
   function isOurFrame(el) {
     const entry = el instanceof HTMLIFrameElement ? frameEntries.get(el) : null;
-    return !!entry && entries.get(entry.el) === entry && entry.loads <= 1;
+    return !!entry && entries.get(entry.el) === entry;
   }
 
   /** 글자층을 띄우지 못했거나 페이지가 건드린 경우: 글자층 없이 끝내고 알립니다(fail closed). */
@@ -98,6 +99,7 @@
     const entry = entries.get(el);
     if (!entry) return;
     clearTimeout(entry.readyTimer);
+    if (entry.srcObserver) entry.srcObserver.disconnect();
     entry.frame.remove();
     entries.delete(el);
     resizeObserver.unobserve(el);
@@ -231,14 +233,28 @@
     }
   }
 
-  /** 캡처 영역에 iframe 등 다른 문서를 그리는 요소(우리 글자층 제외)가 겹치면 true. */
+  const FRAME_TAGS = /^(IFRAME|FRAME|EMBED|OBJECT|PORTAL|FENCEDFRAME)$/;
+
+  function rectsOverlap(r, rect) {
+    return r.width && r.height && r.left < rect.left + rect.width && r.right > rect.left && r.top < rect.top + rect.height && r.bottom > rect.top;
+  }
+
+  /** 캡처 영역에 iframe 등 다른 문서를 그리는 요소가 겹치면 true. 우리 글자층 프레임도 예외 없이 셉니다. */
   function framesOverlap(rect) {
     for (const el of allElements(document)) {
-      if (!/^(IFRAME|FRAME|EMBED|OBJECT|PORTAL|FENCEDFRAME)$/.test(el.tagName) || isOurFrame(el)) continue;
+      if (!FRAME_TAGS.test(el.tagName)) continue;
       for (const r of el.getClientRects()) {
-        if (r.width && r.height && r.left < rect.left + rect.width && r.right > rect.left && r.top < rect.top + rect.height && r.bottom > rect.top) return true;
+        if (rectsOverlap(r, rect)) return true;
       }
     }
+    return false;
+  }
+
+  /** 추가된 노드가 프레임 계열 요소이거나 그런 요소를 담고 있는지. */
+  function hasFrame(node) {
+    if (!(node instanceof Element)) return false;
+    if (FRAME_TAGS.test(node.tagName)) return true;
+    for (const el of allElements(node)) if (FRAME_TAGS.test(el.tagName)) return true;
     return false;
   }
 
@@ -257,11 +273,26 @@
       return { ok: false, error: '요소가 화면에 보이지 않습니다', code: 'capture-unavailable' };
     }
     const rect = { left, top, width: right - left, height: bottom - top };
+    // 캡처할 때는 우리 글자층도 믿지 않습니다: 그 영역에 걸친 글자층은 먼저 없앤 뒤, 남은 프레임이 하나라도 겹치면 거부.
+    for (const entry of [...entries.values()]) {
+      if ([...entry.frame.getClientRects()].some((r) => rectsOverlap(r, rect))) removeEntry(entry.el);
+    }
     if (framesOverlap(rect)) {
       return { ok: false, error: '다른 프레임이 겹친 영역은 캡처하지 않습니다', code: 'capture-unavailable' };
     }
+    // 첫 검사부터 재검사까지 문서 변화를 계속 감시합니다. 그 사이 프레임 계열 요소가 추가·변경되었으면 결과를 버립니다.
+    const check = { el, rect, base, changed: false };
+    check.observer = new MutationObserver((records) => {
+      for (const m of records) {
+        if (m.type === 'attributes' ? FRAME_TAGS.test(m.target.tagName) : [...m.addedNodes].some(hasFrame)) {
+          check.changed = true;
+          return;
+        }
+      }
+    });
+    check.observer.observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['src', 'srcdoc', 'data', 'style', 'class', 'hidden'] });
     const checkId = crypto.randomUUID();
-    pendingChecks.set(checkId, { el, rect, base });
+    pendingChecks.set(checkId, check);
     try {
       const res = await send({ type: 'ocr-capture', rect, viewportWidth: window.innerWidth, checkId });
       if (!res.ok) return res;
@@ -273,6 +304,7 @@
       };
       return { ok: true, result: res.result, frac };
     } finally {
+      check.observer.disconnect();
       pendingChecks.delete(checkId);
     }
   }
@@ -281,7 +313,9 @@
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || msg.type !== 'itx-recheck' || sender.id !== chrome.runtime.id) return false;
     const check = pendingChecks.get(msg.id);
-    const ok = !!check && check.el.isConnected && !framesOverlap(check.rect) && sameBox(baseBox(check.el), check.base);
+    // 감시가 놓친 경우(닫힌 shadow root 안 삽입 등)는 지금 시점의 전수 조사로 보완
+    const ok = !!check && !check.observer.takeRecords().some((m) => m.type === 'attributes' ? FRAME_TAGS.test(m.target.tagName) : [...m.addedNodes].some(hasFrame))
+      && !check.changed && check.el.isConnected && !framesOverlap(check.rect) && sameBox(baseBox(check.el), check.base);
     sendResponse({ ok });
     return false;
   });
@@ -362,11 +396,13 @@
     const entry = { el, frame, boxes: result.boxes, frac, ready: false, active: false, w: 0, h: 0, readyTimer: 0, loads: 0 };
     entries.set(el, entry);
     frameEntries.set(frame, entry);
-    // 글자층 프레임은 스스로 다른 곳으로 이동하지 않습니다. 두 번째 load는 페이지가 프레임을 이동시킨 것이므로 버립니다.
+    // 글자층 프레임은 스스로 다른 곳으로 이동하지 않습니다. 처음 이후의 load나 src 변경은 페이지가 건드린 것이므로 버립니다.
     frame.addEventListener('load', () => {
       entry.loads++;
       if (entry.loads > 1) failLayer(entry);
     });
+    entry.srcObserver = new MutationObserver(() => failLayer(entry));
+    entry.srcObserver.observe(frame, { attributes: true, attributeFilter: ['src', 'srcdoc', 'name', 'sandbox'] });
     ensureRoot().appendChild(frame);
     resizeObserver.observe(el);
     place(entry);

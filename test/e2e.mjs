@@ -77,6 +77,11 @@ const imageServer = await listen((req, res) => {
     held.splice(0).forEach((r) => { r.writeHead(200, { 'Content-Type': 'image/png' }); r.end(png); });
     res.writeHead(200, { 'Access-Control-Allow-Origin': '*' });
     res.end('ok');
+  } else if (p === '/secrethold.html') {
+    // 내용은 바로 그리지만 응답을 끝내지 않아 load 이벤트가 늦게 오는 문서
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.write(secretHtml('SECRET 4826 ACCOUNT'));
+    setTimeout(() => res.end(), 20000);
   } else if (p === '/secret.html') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(secretHtml('SECRET 4826 ACCOUNT'));
@@ -164,6 +169,32 @@ const PAGES = {
       new MutationObserver((ms) => { for (const m of ms) for (const n of m.addedNodes) {
         if (n.tagName === 'IFRAME' && n.src.startsWith('chrome-extension://')) setTimeout(() => { n.contentWindow.location = 'about:blank'; }, 2000);
       } }).observe(document.documentElement, { childList: true, subtree: true });
+    </script>`,
+  // 우리 글자층 프레임을 다른 출처 문서(load가 늦게 오는)로 이동시킨 직후, 같은 자리의 canvas를 캡처하게 유도
+  framecap: `${img(`${IMG_ORIGIN}/ko.png?framecap`, 'width="900" height="320" style="position:absolute;left:20px;top:20px"')}
+    <canvas id="c" width="900" height="320" style="position:absolute;left:20px;top:20px;display:none"></canvas>
+    <script>
+      window.attack = () => {
+        const f = document.querySelector('#__itx_root iframe');
+        f.contentWindow.location = '${IMG_ORIGIN}/secrethold.html';
+        const c = document.getElementById('c');
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, 900, 320);
+        c.style.display = 'block';
+      };
+    </script>`,
+  // 캡처 전 검사와 재검사 사이에만 다른 출처 문서를 잠깐 겹침(재검사 시점에는 없음)
+  between: `<img id="target" width="900" height="320">
+    <script>
+      fetch('/same-origin-ko.png').then((r) => r.blob()).then((b) => { document.getElementById('target').src = URL.createObjectURL(b); });
+      window.flash = () => new Promise((ok) => {
+        const f = document.createElement('iframe');
+        f.src = '${IMG_ORIGIN}/secret.html';
+        f.style.cssText = 'position:absolute;left:20px;top:20px;width:900px;height:320px;border:0;pointer-events:none';
+        document.body.appendChild(f);
+        f.onload = () => setTimeout(() => { f.remove(); ok(); }, 300);
+      });
     </script>`,
   // 우리 글자층 컨테이너(#__itx_root) 안에 다른 출처 문서를 넣어 캡처 겹침 검사를 피하려는 시도
   spoof: `${img(`${IMG_ORIGIN}/ko.png?spoof`)}
@@ -666,11 +697,59 @@ try {
     await page.close();
   }
   {
+    // (a) 글자층 프레임을 이동시킨 직후(아직 load 전) 그 자리를 캡처하게 해도 외부 문서 내용을 인식하지 않음
+    const page = await openPage('framecap');
+    const okLayer = await recognized(page, '[보안] framecap 준비(글자층)');
+    await worker.evaluate(() => { recentTexts.length = 0; });
+    const before = await stats();
+    await page.evaluate(() => window.attack());
+    await page.waitForTimeout(800);
+    const p = await imagePoint(page, GLYPHS.blank.x, GLYPHS.blank.y);
+    await page.mouse.move(p.x + 5, p.y + 200);
+    await page.mouse.move(p.x, p.y, { steps: 20 });
+    await page.waitForTimeout(5000);
+    const after = await stats();
+    const text = await worker.evaluate(() => recentTexts.join('\n'));
+    record('[보안] 글자층 프레임을 이동시킨 직후 그 자리를 캡처하게 해도 외부 문서 내용을 인식하지 않음',
+      okLayer && !text.includes('SECRET'), JSON.stringify({ before, after, secret: text.includes('SECRET') }));
+    await page.close();
+  }
+  {
+    // (b) 캡처 전 검사와 재검사 사이에 iframe을 넣었다 빼도 결과를 버림 (시험용으로 서비스 워커의 캡처를 붙잡아 둠)
+    await worker.evaluate(() => {
+      const orig = chrome.tabs.captureVisibleTab.bind(chrome.tabs);
+      globalThis.__capHold = { waiting: false, release: null };
+      chrome.tabs.captureVisibleTab = (...args) => new Promise((resolve, reject) => {
+        globalThis.__capHold.waiting = true;
+        globalThis.__capHold.release = () => orig(...args).then(resolve, reject);
+      });
+      globalThis.__capRestore = () => { chrome.tabs.captureVisibleTab = orig; };
+    });
+    const before = await stats();
+    const page = await openPage('between');
+    const p = await imagePoint(page, GLYPHS.blank.x, GLYPHS.blank.y);
+    await page.mouse.move(p.x + 200, p.y + 300);
+    await page.mouse.move(p.x, p.y, { steps: 30 });
+    let waited = false;
+    for (let i = 0; i < 100 && !waited; i++) {
+      waited = await worker.evaluate(() => globalThis.__capHold.waiting);
+      if (!waited) await page.waitForTimeout(100);
+    }
+    if (waited) await page.evaluate(() => window.flash());
+    await worker.evaluate(() => { globalThis.__capRestore(); if (globalThis.__capHold.release) globalThis.__capHold.release(); });
+    await page.waitForTimeout(4000);
+    const after = await stats();
+    record('[보안] 캡처 전 검사와 재검사 사이에 iframe을 넣었다 빼도 결과를 버림',
+      waited && after.layers === before.layers && after.discarded === before.discarded + 1, JSON.stringify({ waited, before, after }));
+    await page.close();
+  }
+  {
     // 페이지가 #__itx_root 안에 넣은 다른 출처 프레임은 '우리 프레임'으로 취급하지 않음(캡처 거부)
     const page = await openPage('spoof');
     const okLayer = await recognized(page, '[보안] spoof 준비(첫 이미지)');
     await page.waitForFunction(() => document.getElementById('b').complete && document.getElementById('b').naturalWidth);
     await page.evaluate(() => window.attack());
+    await worker.evaluate(() => { recentTexts.length = 0; });
     const before = await stats();
     const r = await page.evaluate(() => document.getElementById('b').getBoundingClientRect().toJSON());
     await page.mouse.move(r.x + 850, r.y + 300 + 200);
