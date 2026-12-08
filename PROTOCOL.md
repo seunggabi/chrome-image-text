@@ -1,0 +1,71 @@
+# Native messaging 규약
+
+확장 프로그램과 native host(macOS: Swift + Apple Vision, Windows: `windows/`) 사이의 메시지 형식입니다.
+
+- host 이름: `com.seunggabi.image_text`
+- 확장 ID: `extension-id.txt`. **한 줄에 ID 하나씩, 여러 줄 가능**(개발용 고정 ID, Chrome 웹 스토어가 부여한 ID 등). 빈 줄과 `#` 뒤의 주석은 무시합니다. 설치 스크립트는 모든 ID를 host manifest의 `allowed_origins`에 `chrome-extension://<ID>/` 로 넣습니다. 첫 줄은 `extension/manifest.json`의 `key`로 고정되는 개발용 ID입니다.
+- 전송: Chrome native messaging 표준. 각 메시지는 4바이트 길이(호스트 바이트 순서, macOS/Windows 모두 little-endian) + UTF-8 JSON.
+- 크기 제한(Chrome 공식 문서 https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging ):
+  - host → Chrome: 메시지 하나당 최대 1 MB
+  - Chrome → host: 메시지 하나당 최대 64 MiB
+  - 확장은 base64 문자열 길이가 약 48 MiB를 넘지 않도록, 그리고 긴 변이 4096px를 넘지 않도록 이미지를 줄여서 보냅니다.
+- host는 요청마다 새로 뜨지 않습니다. 확장이 `connectNative` 포트 하나를 계속 열어 두므로, host는 stdin이 닫힐(EOF) 때까지 살아 있으며 여러 요청을 차례로 처리해야 합니다.
+- 응답 순서는 요청 순서와 달라도 됩니다. 확장은 `id`로 짝을 맞춥니다.
+- stdout에는 프레임된 메시지 외에 아무것도 쓰면 안 됩니다(로그는 stderr).
+
+## 요청
+
+### OCR
+
+```json
+{ "id": 1, "image": "<base64 인코딩된 이미지 파일 바이트(PNG/JPEG/GIF/WebP 등)>" }
+```
+
+### 연결 확인(ping)
+
+```json
+{ "id": 2, "ping": true }
+```
+
+## 응답
+
+### OCR 성공
+
+```json
+{
+  "id": 1,
+  "width": 900,
+  "height": 320,
+  "lines": [
+    {
+      "text": "Live Text 2026 테스트 문장입니다",
+      "x": 0.044, "y": 0.36, "w": 0.62, "h": 0.15,
+      "words": [
+        { "text": "Live", "x": 0.044, "y": 0.36, "w": 0.08, "h": 0.15 }
+      ]
+    }
+  ]
+}
+```
+
+- `width`, `height`: 디코딩한 이미지의 픽셀 크기.
+- `x, y, w, h`: 0~1 정규화 좌표, **왼쪽 위 원점**(Vision은 왼쪽 아래 원점이므로 host가 Y를 뒤집음).
+- `lines`: 인식된 줄. 순서는 의미 없음(확장이 위→아래, 왼→오른쪽 순으로 다시 정렬).
+- `words`: 선택 사항. 줄의 `text`를 공백으로 나눈 단어 순서 그대로이며, 단어들을 `" "`로 이으면 줄의 `text`와 같아야 합니다. 단어별 box를 구할 수 없으면 생략합니다(확장이 줄 box를 글자 수 비율로 나눠 씀).
+- 글자가 없으면 `"lines": []`.
+
+### ping 응답
+
+```json
+{ "id": 2, "pong": true, "version": "1.0.0", "platform": "mac" }
+```
+
+`platform`은 `"mac"` 또는 `"windows"`.
+
+### 오류
+
+```json
+{ "id": 1, "error": "이미지를 디코딩하지 못했습니다" }
+```
+
+`id`를 읽을 수 없는 요청이면 `"id": null`.

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Image Text · 설정</title>
+<style>
+  body { font: 14px/1.6 -apple-system, "Segoe UI", "Apple SD Gothic Neo", sans-serif; max-width: 720px; margin: 32px auto; padding: 0 16px; color: #222; }
+  h1 { font-size: 20px; }
+  h2 { font-size: 16px; margin-top: 28px; }
+  code, pre { background: #f3f3f3; border-radius: 4px; padding: 1px 4px; }
+  pre { padding: 10px 12px; overflow-x: auto; }
+  #status { padding: 10px 12px; border-radius: 6px; background: #f3f3f3; }
+  #status.ok { background: #e6f4ea; }
+  #status.bad { background: #fce8e6; }
+  li { margin: 4px 0; }
+  button { font: inherit; }
+</style>
+</head>
+<body>
+<h1>Image Text</h1>
+<p>웹페이지 이미지 위에 마우스를 잠시 올려 두면 이미지 안의 글자를 인식합니다. 그다음 글자를 드래그해서 선택하고 <kbd>Cmd</kbd>+<kbd>C</kbd>(Windows는 <kbd>Ctrl</kbd>+<kbd>C</kbd>)로 복사하세요. 글자 인식은 이 컴퓨터 안에서만 이루어지며 이미지를 외부로 보내지 않습니다.</p>
+
+<h2>OCR 도우미(native host) 상태</h2>
+<div id="status">확인 중…</div>
+<p><button id="recheck">다시 확인</button></p>
+
+<div id="install" hidden>
+  <h2>설치 방법</h2>
+  <div id="install-mac" hidden>
+    <ol>
+      <li>저장소를 내려받습니다: <a class="repo" target="_blank" rel="noopener"></a></li>
+      <li>터미널에서 저장소 폴더로 이동해 <code>./install.sh</code> 를 실행합니다(Xcode Command Line Tools의 <code>swiftc</code> 필요).</li>
+      <li>이 화면에서 “다시 확인”을 누릅니다.</li>
+    </ol>
+  </div>
+  <div id="install-win" hidden>
+    <ol>
+      <li>저장소를 내려받습니다: <a class="repo" target="_blank" rel="noopener"></a></li>
+      <li>PowerShell에서 저장소 폴더로 이동해 <code>windows\install.ps1</code> 을 실행합니다. 자세한 내용은 저장소의 <code>windows/README.md</code>를 보세요.</li>
+      <li>이 화면에서 “다시 확인”을 누릅니다.</li>
+    </ol>
+  </div>
+  <div id="install-other" hidden>
+    <p>현재 macOS와 Windows만 지원합니다.</p>
+  </div>
+  <p id="forbidden" hidden>도우미는 설치되어 있지만 이 확장의 ID(<code id="ext-id"></code>)가 허용 목록에 없습니다. 설치 스크립트를 다시 실행하세요.</p>
+</div>
+
+<h2>꺼 둔 사이트</h2>
+<p>툴바 아이콘을 누르면 현재 사이트에서 켜고 끌 수 있습니다.</p>
+<ul id="sites"></ul>
+
+<script src="config.js"></script>
+<script src="options.js"></script>
+</body>
+</html>

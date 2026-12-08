@@ -1,0 +1,9 @@
+node_modules/
+build/
+dist/
+test/.tmp/
+*.pem
+.DS_Store
+# 도구 상태 폴더
+.claude/
+.omc/

@@ -1,0 +1,46 @@
+{
+  "manifest_version": 3,
+  "name": "Image Text",
+  "version": "1.0.0",
+  "description": "웹페이지 이미지 안의 글자를 드래그해 선택하고 복사합니다. macOS의 Live Text처럼, 글자 인식은 기기 안에서만 합니다.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxi1X0HyEqU/2YhoeKz8nqUwh0YEcZvUyAv1/DA+5dxbTejtzoUF6dlrEoq2mhlUoZCPG5RQhFsvnPr5vkE8/OxuHZj7ANpF943tLkcnz7ahTz9hDmj8Z9RT6nIHaLF9VGbafXJghULk4XaphPZXQbFr/y+PKGPzT0ah1nErBTKVsLHR+tzoJBtOtG4FuK+bVW5bYygqBgBgaCZYlUu1LzFMycHElrlAy3G4aMFOEPPxRQ+dYkgu3yXdWDkEgPwZFWUmAHnS9DYmUc9YVeF15i4SP0AtdClHyqWxT+1oeHmSOUMm809V0MYlO7JqagBHg49viUQAJ0HJHnmD8f7TNkQIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "storage"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "css": [
+        "content.css"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ],
+  "action": {
+    "default_title": "Image Text (클릭: 이 사이트에서 켜기/끄기)",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
+  },
+  "options_page": "options.html",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

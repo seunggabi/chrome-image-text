@@ -1,0 +1,168 @@
+// 데모 GIF(docs/demo.gif)와 스토어 스크린샷(docs/store/*.png)을 만듭니다.
+// 실제 확장 + 실제 native host로 동작하는 화면을 녹화합니다. 녹화에는 마우스 커서가 찍히지 않으므로
+// 시험 페이지에 커서 표시용 요소만 넣습니다(모양은 그 지점의 실제 CSS cursor 값을 따름).
+//
+// 실행: npm run demo   (ffmpeg 필요)
+
+import { chromium } from 'playwright';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const EXT_DIR = path.join(ROOT, 'extension');
+const DOCS = path.join(ROOT, 'docs');
+const png = fs.readFileSync(path.join(ROOT, 'test', 'fixtures', 'ko.png'));
+const W = 1280;
+const H = 800;
+
+function listen(handler) {
+  return new Promise((resolve) => {
+    const server = http.createServer(handler);
+    server.listen(0, '127.0.0.1', () => resolve(server));
+  });
+}
+
+const imageServer = await listen((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'image/png' });
+  res.end(png);
+});
+const IMG = `http://localhost:${imageServer.address().port}/ko.png`;
+
+const CURSOR_SCRIPT = `
+  const c = document.createElement('div');
+  c.id = 'demo-cursor';
+  document.documentElement.appendChild(c);
+  window.addEventListener('mousemove', (e) => {
+    c.style.left = e.clientX + 'px';
+    c.style.top = e.clientY + 'px';
+    const el = document.elementFromPoint(e.clientX, e.clientY);
+    c.className = el && getComputedStyle(el).cursor === 'text' ? 'ibeam' : 'arrow';
+  }, true);`;
+
+const HTML = `<!doctype html><meta charset="utf-8"><title>Image Text 데모</title>
+<style>
+  body { margin: 0; padding: 40px 60px; font: 18px/1.5 -apple-system, "Apple SD Gothic Neo", sans-serif; background: #fafafa; color: #222; }
+  h1 { font-size: 26px; margin: 0 0 6px; }
+  p { margin: 0 0 22px; color: #555; }
+  img { display: block; border: 1px solid #ddd; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,.08); }
+  textarea { margin-top: 26px; width: 900px; height: 110px; font: 20px/1.5 -apple-system, "Apple SD Gothic Neo", sans-serif; padding: 10px 12px; border: 1px solid #bbb; border-radius: 8px; box-sizing: border-box; }
+  #demo-cursor { position: fixed; z-index: 2147483647; pointer-events: none; width: 0; height: 0; }
+  #demo-cursor.arrow::before { content: ""; position: absolute; left: 0; top: 0; border-style: solid; border-width: 0 0 22px 14px; border-color: transparent transparent transparent #111; transform: skewY(25deg); transform-origin: 0 0; filter: drop-shadow(0 0 1.5px #fff) drop-shadow(0 0 1px #fff); }
+  #demo-cursor.ibeam::before { content: ""; position: absolute; left: -1px; top: -12px; width: 2px; height: 24px; background: #111; box-shadow: 0 0 0 1px #fff; }
+</style>
+<h1>Image Text</h1>
+<p>이미지 위에 마우스를 올리고, 글자를 드래그해 선택한 뒤 복사하세요.</p>
+<img id="target" src="${IMG}" width="900" height="320" alt="">
+<textarea id="paste" placeholder="여기에 붙여넣기"></textarea>
+<script>${CURSOR_SCRIPT}</script>`;
+
+const pageServer = await listen((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+  res.end(HTML);
+});
+const PAGE = `http://localhost:${pageServer.address().port}/`;
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'itx-demo-'));
+const profile = path.join(tmp, 'profile');
+const videoDir = path.join(tmp, 'video');
+fs.mkdirSync(profile);
+execFileSync(path.join(ROOT, 'install.sh'), ['--dir', path.join(profile, 'NativeMessagingHosts')], {
+  env: { ...process.env, ITX_INSTALL_DIR: path.join(tmp, 'host') },
+  stdio: ['ignore', 'ignore', 'inherit'],
+});
+
+const context = await chromium.launchPersistentContext(profile, {
+  channel: 'chromium',
+  headless: true,
+  viewport: { width: W, height: H },
+  recordVideo: { dir: videoDir, size: { width: W, height: H } },
+  args: [`--disable-extensions-except=${EXT_DIR}`, `--load-extension=${EXT_DIR}`],
+});
+await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: PAGE.slice(0, -1) });
+
+// 녹화 전에 host를 미리 깨워 둡니다(첫 인식 때 모델 로드 시간이 녹화에 들어가지 않도록).
+let worker = context.serviceWorkers()[0] || (await context.waitForEvent('serviceworker'));
+const status = await worker.evaluate(() => hostStatus());
+if (!status.ok) throw new Error(`native host 연결 실패: ${JSON.stringify(status)}`);
+await worker.evaluate(async (src) => {
+  const r = await ocrUrl(src);
+  if (!r.lines.length) throw new Error('OCR 결과 없음');
+}, IMG + '?warm');
+
+const page = context.pages()[0] || (await context.newPage());
+const startedAt = Date.now();
+await page.goto(PAGE);
+await page.waitForFunction(() => document.getElementById('target').complete);
+
+async function imagePoint(ix, iy) {
+  return page.evaluate(([ix, iy]) => {
+    const r = document.getElementById('target').getBoundingClientRect();
+    return { x: r.left + 1 + ix, y: r.top + 1 + iy };
+  }, [ix, iy]);
+}
+
+// 1) 이미지 위로 마우스 이동 → OCR
+await page.mouse.move(1100, 700);
+await page.waitForTimeout(700);
+const hover = await imagePoint(780, 290);
+await page.mouse.move(hover.x, hover.y, { steps: 25 });
+await page.waitForSelector('#__itx_root .itx-layer[data-itx-ready] .itx-word', { state: 'attached', timeout: 60000 });
+await page.waitForTimeout(500);
+
+// 2) 두 줄 드래그
+const a = await imagePoint(41, 66);
+const b = await imagePoint(682, 156);
+await page.mouse.move(a.x, a.y, { steps: 25 });
+await page.waitForTimeout(400);
+await page.mouse.down();
+await page.mouse.move(b.x, b.y, { steps: 45 });
+await page.mouse.up();
+await page.waitForTimeout(700);
+const selected = await page.evaluate(() => window.getSelection().toString());
+await page.screenshot({ path: path.join(DOCS, 'store', 'screenshot-1.png') });
+
+// 3) 복사 → 입력칸에 붙여넣기
+await page.keyboard.press('ControlOrMeta+c');
+await page.waitForTimeout(300);
+const box = await page.locator('#paste').boundingBox();
+await page.mouse.move(box.x + 120, box.y + 50, { steps: 25 });
+await page.mouse.click(box.x + 120, box.y + 50);
+await page.waitForTimeout(300);
+await page.keyboard.press('ControlOrMeta+v');
+await page.waitForTimeout(1200);
+const pasted = await page.inputValue('#paste');
+await page.screenshot({ path: path.join(DOCS, 'store', 'screenshot-2.png') });
+await page.waitForTimeout(800);
+const durationSec = (Date.now() - startedAt) / 1000;
+
+const video = page.video();
+await context.close();
+imageServer.close();
+pageServer.close();
+
+if (pasted !== selected || !pasted.includes('\n')) {
+  throw new Error(`붙여넣은 글자가 선택과 다릅니다: ${JSON.stringify({ selected, pasted })}`);
+}
+
+const webm = await video.path();
+const gif = path.join(DOCS, 'demo.gif');
+// 녹화 시작 직후 빈 화면(about:blank)을 건너뛰고, 800px 폭·12fps·팔레트 최적화로 GIF를 만듭니다.
+const total = Number(execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', webm]).toString().trim());
+const start = Math.max(0, total - durationSec);
+execFileSync('ffmpeg', [
+  '-y', '-v', 'error', '-ss', start.toFixed(2), '-i', webm,
+  '-vf', 'fps=12,scale=800:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=96:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle',
+  gif,
+]);
+fs.rmSync(tmp, { recursive: true, force: true }); // 이번 실행에서 만든 임시 폴더
+
+console.log(`선택/붙여넣기: ${JSON.stringify(pasted)}`);
+for (const f of [gif, path.join(DOCS, 'store', 'screenshot-1.png'), path.join(DOCS, 'store', 'screenshot-2.png')]) {
+  const info = execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', f]).toString().trim();
+  console.log(`${path.relative(ROOT, f)}: ${info.replace(',', 'x')}, ${(fs.statSync(f).size / 1024).toFixed(0)} KB`);
+}
+console.log(`GIF 길이: 약 ${(total - start).toFixed(1)}초`);

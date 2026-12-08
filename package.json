@@ -1,0 +1,16 @@
+{
+  "name": "chrome-image-text",
+  "version": "1.0.0",
+  "private": true,
+  "description": "이미지 안의 글자를 드래그해 선택·복사하는 Chrome 확장 (Apple Vision OCR)",
+  "scripts": {
+    "test": "node test/e2e.mjs",
+    "package": "node tools/package.mjs",
+    "demo": "node tools/demo.mjs",
+    "icons": "swift tools/make-icons.swift extension/icons"
+  },
+  "devDependencies": {
+    "playwright": "1.66.0-alpha-2026-11-18"
+  },
+  "license": "MIT"
+}
