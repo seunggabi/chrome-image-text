@@ -533,8 +533,10 @@ function layerMeet(nonce, kind, part) {
     meets.set(nonce, m);
   }
   if (m[kind]) {
-    // 같은 nonce로 두 번 오면 둘 다 거부
-    part.respond({ ok: false });
+    // 같은 nonce로 같은 쪽이 두 번 오면 이 nonce의 대기 중인 요청을 모두 거부하고 버립니다.
+    clearTimeout(m.timer);
+    meets.delete(nonce);
+    for (const p of [m.hello, m.bind, part]) if (p) p.respond({ ok: false });
     return;
   }
   m[kind] = part;
@@ -630,8 +632,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
   if (msg.type === 'layer-bind') {
-    // 콘텐츠 스크립트가 자기가 만든 프레임의 nonce와 토큰을 묶음
-    if (typeof msg.nonce !== 'string' || typeof msg.token !== 'string' || !sender.tab || (sender.url || '').startsWith(LAYER_URL)) {
+    // 콘텐츠 스크립트가 자기가 만든 프레임의 nonce와 토큰을 묶음. 허용 목록: 이 확장의 콘텐츠 스크립트(탭 안, 웹 출처)만.
+    const EXT_ORIGIN = new URL(LAYER_URL).origin;
+    const senderOrigin = sender.origin || originOf(sender.url);
+    const fromContentScript = sender.id === chrome.runtime.id && !!sender.tab && typeof senderOrigin === 'string'
+      && senderOrigin !== EXT_ORIGIN && !senderOrigin.startsWith('chrome-extension:');
+    if (typeof msg.nonce !== 'string' || typeof msg.token !== 'string' || !fromContentScript) {
       sendResponse({ ok: false });
       return false;
     }

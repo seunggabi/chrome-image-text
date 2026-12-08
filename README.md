@@ -48,15 +48,17 @@ Chromium은 사용자 데이터 폴더 아래 `NativeMessagingHosts/`에서 host
 | Chromium | `Chromium/NativeMessagingHosts` | Chrome 문서 |
 | Chrome for Testing | `Google/Chrome for Testing/NativeMessagingHosts` | 이 기기의 기본 사용자 데이터 폴더 이름 확인 |
 | Microsoft Edge (Beta/Dev/Canary) | `Microsoft Edge[ 채널]/NativeMessagingHosts` | [Edge 문서](https://learn.microsoft.com/en-us/microsoft-edge/extensions/developer-guide/native-messaging) |
-| Naver Whale | `Naver/Whale/NativeMessagingHosts` | 공식 문서 **미확인**. Whale 바이너리에 이 경로 문자열이 있고 폴더가 실제로 존재함 |
+| Naver Whale | `Naver/Whale/NativeMessagingHosts` | 공식 문서는 찾지 못함. Whale 바이너리에 이 경로 문자열이 있고 폴더가 실제로 존재함. 실측은 아래 참고 |
 | Brave | `BraveSoftware/Brave-Browser/NativeMessagingHosts` | 공식 문서 미확인(커뮤니티 정보) |
 | Vivaldi | `Vivaldi/NativeMessagingHosts` | 미확인(프로필 위치에서 추정) |
 | Arc | `Arc/User Data/NativeMessagingHosts` | 미확인(커뮤니티 정보) |
 
 특정 브라우저에만 등록하려면 `./install.sh chrome whale` 처럼 이름을 적습니다.
 
-**Whale**: Whale의 확장 API에서 `chrome.runtime.connectNative`(native messaging)를 지원한다는 공식 문서는
-**확인하지 못했습니다(미확인)**. 이 저장소의 자동 시험은 Chrome for Testing에서만 돌렸고 Whale에서는 돌리지 않았습니다.
+**Whale**: `chrome.runtime.connectNative`(native messaging) 지원은 **확인됨(headless)**. Naver Whale 5.41(Chromium 156)에서
+별도 프로필·headless로 확장 로드, native host 연결, 교차 출처 이미지 드래그·복사, 화면 캡처 경로를 확인했습니다. 창이 뜨는
+일반 모드와 시스템 클립보드 복사는 자동 시험으로 확인하지 않았습니다. `npm test`는 Chrome for Testing에서 돌며, 브랜드
+Chrome은 자동 시험하지 않습니다.
 
 ## 동작 방식
 
@@ -91,7 +93,8 @@ Chromium은 사용자 데이터 폴더 아래 `NativeMessagingHosts/`에서 host
   글자도 페이지의 `getSelection()`에는 나타나지 않음). 콘텐츠 스크립트도 글자를 받지 않습니다. (시험)
 - **글자층 토큰**은 추측할 수 없는 일회용 값으로 콘텐츠 스크립트 메모리에만 있고(프레임 주소·DOM에 없음), 요청한 탭에
   묶여 있습니다. 페이지가 글자층 프레임과 같은 주소로 자기 프레임을 띄워도 글자를 받지 못하고(시험: 경합, 진짜 프레임을
-  없앤 경우 — 이때는 글자층을 정리하고 안내), 다른 탭용 토큰을 주소에 붙여 embed 해도 받지 못합니다(시험).
+  없앤 경우 — 이때는 글자층을 정리하고 안내). 글자층은 주소를 읽지 않으므로 주소에 토큰을 붙여 embed 해도 소용이 없고,
+  다른 페이지가 띄운 `layer.html`은 그 탭의 콘텐츠 스크립트가 자기 프레임으로 결속하지 않는 한 글자를 받지 못합니다(시험).
   글자층에는 `message` 수신 코드가 없어 부모 페이지의 `postMessage`를 받지 않습니다(미시험).
 - **글자층을 건드리는 페이지**: 페이지가 글자층 프레임을 다른 곳으로 이동시키면 글자층을 없애고 안내합니다(시험).
   5초 안에 준비되지 않거나 오류를 알리면 같은 방식으로 끝냅니다(fail closed). 페이지가 글자층 컨테이너 안에 자기
