@@ -6,7 +6,7 @@ set -euo pipefail
 
 HOST_NAME="com.seunggabi.image_text"
 APP_SUPPORT="$HOME/Library/Application Support"
-INSTALL_DIR="$APP_SUPPORT/chrome-image-text"
+INSTALL_DIR="${ITX_INSTALL_DIR:-$APP_SUPPORT/chrome-image-text}" # install.sh와 같은 환경 변수
 
 BROWSER_DIRS=(
   "Google/Chrome"

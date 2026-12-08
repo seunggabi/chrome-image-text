@@ -10,7 +10,7 @@
     "icons": "swift tools/make-icons.swift extension/icons"
   },
   "devDependencies": {
-    "playwright": "1.66.0-alpha-2026-11-18"
+    "playwright": "1.65.2"
   },
   "license": "MIT"
 }

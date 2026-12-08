@@ -64,6 +64,12 @@ mv -f "$HOST_BIN.tmp" "$HOST_BIN"
 chmod 755 "$HOST_BIN"
 echo "  설치: $HOST_BIN"
 
+# JSON 문자열 안에 넣을 수 있게 \ 와 " 를 이스케이프합니다(경로에 따옴표 등이 있어도 manifest가 깨지지 않게).
+json_escape() {
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+HOST_BIN_JSON="$(json_escape "$HOST_BIN")"
+
 write_manifest() {
   local dir="$1"
   mkdir -p "$dir"
@@ -71,7 +77,7 @@ write_manifest() {
 {
   "name": "$HOST_NAME",
   "description": "Image Text - Apple Vision OCR 도우미",
-  "path": "$HOST_BIN",
+  "path": "$HOST_BIN_JSON",
   "type": "stdio",
   "allowed_origins": [
 $ORIGINS

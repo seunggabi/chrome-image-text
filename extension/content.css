@@ -1,4 +1,4 @@
-/* 이미지 위에 겹쳐 놓는 투명 글자 레이어의 호스트 요소. 페이지 스타일에 휘둘리지 않도록 id 선택자 + !important 를 씁니다. */
+/* 이미지 위에 겹쳐 놓는 글자층 프레임(layer.html)들을 담는 컨테이너. 페이지 스타일에 휘둘리지 않도록 id 선택자 + !important 를 씁니다. */
 #__itx_root {
   position: absolute !important;
   left: 0 !important;
@@ -14,12 +14,6 @@
   transform: none !important;
   filter: none !important;
   display: block !important;
-}
-
-/* 페이지가 user-select: none 이어도 글자 레이어는 선택되게 합니다(레이어 내부 스타일은 content.js의 closed shadow 안에 있음). */
-#__itx_root {
-  -webkit-user-select: text !important;
-  user-select: text !important;
 }
 
 #__itx_toast {

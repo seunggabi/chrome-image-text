@@ -22,7 +22,9 @@ Image Text
 - 선택을 막아 둔 페이지(user-select: none)에서도 이미지 글자는 선택·복사됩니다.
 - 툴바 아이콘으로 사이트별로 켜고 끌 수 있습니다.
 
-글자 인식은 이 컴퓨터 안에서만 이루어집니다. macOS는 Apple Vision, Windows는 별도 도우미를 씁니다. 이미지를 외부 서버로 보내지 않습니다.
+글자 인식은 이 컴퓨터 안에서만 이루어집니다(macOS의 Apple Vision). 이미지를 외부 서버로 보내지 않으며, 인식한 글자는 확장 안의 글자층에만 있어 방문한 웹페이지가 읽을 수 없습니다.
+
+※ 현재 macOS에서 동작합니다.
 
 ※ 이 확장은 글자 인식을 위해 컴퓨터에 작은 도우미 프로그램(native messaging host)이 필요합니다. 설치 후 안내 화면에 나오는 방법(https://github.com/seunggabi/chrome-image-text )으로 한 번 설치하세요. 무료·오픈소스(MIT)입니다.
 
@@ -36,7 +38,9 @@ Select text inside images on any web page by dragging with the mouse, then copy 
 - Works even on pages that disable text selection.
 - Turn it on or off per site from the toolbar icon.
 
-Text recognition runs entirely on your computer (Apple Vision on macOS, a local helper on Windows). Images are never sent to any server.
+Text recognition runs entirely on your computer (Apple Vision on macOS). The extension does not send images to any server, and the recognized text lives only in the extension's own text layer, which the web page cannot read.
+
+Currently works on macOS.
 
 Note: a small local helper (native messaging host) is required for OCR. The options page links to the install instructions (https://github.com/seunggabi/chrome-image-text ). Free and open source (MIT).
 
@@ -54,12 +58,12 @@ manifest의 권한은 `nativeMessaging`, `storage`, 호스트 권한 `<all_urls>
 |---|---|
 | `nativeMessaging` | 글자 인식(OCR)을 기기 안의 도우미 프로그램(macOS Apple Vision 등)에 맡기기 위해 씁니다. 이미지를 외부 서버로 보내지 않기 위한 방식입니다. |
 | `storage` | 사용자가 꺼 둔 사이트 목록을 기기에 저장합니다. |
-| 호스트 권한 `<all_urls>` | (1) 사용자가 마우스를 올린 이미지의 원본 바이트를 서비스 워커에서 쿠키 없이 가져오기 위해 씁니다(내부망 주소는 가져오지 않음). 이미지는 대부분 페이지와 다른 출처(CDN)에 있어, 페이지 안 canvas로는 교차 출처 제한 때문에 읽을 수 없습니다. (2) `blob:`·canvas·CSS 배경, 로그인해야 보이는 이미지처럼 주소로 가져올 수 없는 이미지는 `chrome.tabs.captureVisibleTab`으로 화면의 그 영역만 잘라 인식하는데, 이 API에 호스트 권한이 필요합니다. (3) 어느 사이트의 이미지에서든 글자 레이어를 띄우기 위해 콘텐츠 스크립트를 모든 페이지에 넣습니다. 이미지 가져오기·캡처는 사용자가 이미지 위에 마우스를 올렸을 때 그 이미지 하나에 대해서만 합니다. |
+| 호스트 권한 `<all_urls>` | (1) 사용자가 마우스를 올린 이미지의 원본 바이트를 서비스 워커에서 쿠키 없이 가져오기 위해 씁니다(주소에 적힌 호스트가 IP 문자열·로컬 이름 등 내부망이면 가져오지 않음). 이미지는 대부분 페이지와 다른 출처(CDN)에 있어, 페이지 안 canvas로는 교차 출처 제한 때문에 읽을 수 없습니다. (2) `blob:`·canvas·CSS 배경, 로그인해야 보이는 이미지처럼 주소로 가져올 수 없는 이미지는 `chrome.tabs.captureVisibleTab`으로 화면의 그 영역만 잘라 인식하는데, 이 API에 호스트 권한이 필요합니다. (3) 어느 사이트의 이미지에서든 글자 레이어를 띄우기 위해 콘텐츠 스크립트를 모든 페이지에 넣습니다. 이미지 가져오기·캡처는 사용자가 이미지 위에 마우스를 올렸을 때 그 이미지 하나에 대해서만 합니다. |
 
 (EN)
-- `nativeMessaging`: OCR is performed by a local helper program (Apple Vision on macOS) so images never leave the device.
+- `nativeMessaging`: OCR is performed by a local helper program (Apple Vision on macOS) so the extension does not send images off the device.
 - `storage`: stores the list of sites where the user turned the extension off.
-- `<all_urls>` host permission: (1) fetch the bytes of the image the user hovers, from the service worker, without cookies/credentials (internal-network addresses are never fetched) — most images are served from other origins (CDNs), and canvas access in the page is blocked by cross-origin rules; (2) `chrome.tabs.captureVisibleTab` for images that have no fetchable URL (blob:, canvas, CSS backgrounds), cropping only that image's area; (3) run the overlay content script on any site. Fetch/capture happens only for the single image the user hovers.
+- `<all_urls>` host permission: (1) fetch the bytes of the image the user hovers, from the service worker, without cookies/credentials (URLs whose host is a private/loopback IP literal or a local name are not fetched) — most images are served from other origins (CDNs), and canvas access in the page is blocked by cross-origin rules; (2) `chrome.tabs.captureVisibleTab` for images that cannot be fetched (blob:, canvas, CSS backgrounds, and images that require the user to be logged in, since the extension fetches without cookies), cropping only that image's area; (3) run the overlay content script on any site. Fetch/capture happens only for the single image the user hovers.
 
 ## 원격 코드 사용 여부
 

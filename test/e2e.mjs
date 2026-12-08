@@ -8,7 +8,7 @@
 // - 페이지는 page.site.test, 이미지는 img.site.test(포트도 다름)에서 내보냅니다 → 교차 출처, CORS 헤더 없음.
 //   확장은 loopback 주소(127.0.0.1, localhost)의 이미지를 가져오지 않으므로, 시험에서만
 //   --host-resolver-rules 로 *.site.test 를 127.0.0.1 로 돌립니다(제품 코드에는 시험용 예외가 없음).
-// - 글자 레이어는 closed shadow root 안에 있어 페이지(시험 코드 포함)에서 읽을 수 없습니다. 그래서 합격 판정은
+// - 글자층은 확장 출처의 프레임(layer.html)이라 페이지에서 읽을 수 없습니다. 그래서 합격 판정은
 //   실제 Cmd+C 후의 클립보드 내용으로 합니다.
 
 import { chromium } from 'playwright';
@@ -49,10 +49,38 @@ function listen(handler) {
 
 const png = fs.readFileSync(path.join(ROOT, 'test', 'fixtures', 'ko.png'));
 const transparentPng = fs.readFileSync(path.join(ROOT, 'test', 'fixtures', 'ko-transparent.png'));
+const serverLog = { loopbackHit: false };
+const slowSeen = {};
+const held = [];
+const secretHtml = (t) => `<!doctype html><meta charset=utf-8><body style="margin:0;background:#fff;font:bold 64px sans-serif;color:#000;padding:40px">${t}</body>`;
 const imageServer = await listen((req, res) => {
   const p = req.url.split('?')[0];
   // Access-Control-Allow-Origin 헤더 없음
-  if (p === '/ko.png') {
+  if (p === '/redir') {
+    // 공개 이름 → loopback 주소로 리디렉션(주소 차단 우회 시도)
+    res.writeHead(302, { Location: `http://127.0.0.1:${imageServer.address().port}/hit.png` });
+    res.end();
+  } else if (p === '/hit.png') {
+    serverLog.loopbackHit = true;
+    res.writeHead(200, { 'Content-Type': 'image/png' });
+    res.end(png);
+  } else if (p.startsWith('/slow')) {
+    // 첫 요청(페이지의 <img>)은 보내고, 그다음 요청(서비스 워커의 fetch)은 /release 때까지 붙잡아 대기열을 채움
+    slowSeen[p] = (slowSeen[p] || 0) + 1;
+    if (slowSeen[p] === 1) {
+      res.writeHead(200, { 'Content-Type': 'image/png' });
+      res.end(png);
+    } else {
+      held.push(res);
+    }
+  } else if (p === '/release') {
+    held.splice(0).forEach((r) => { r.writeHead(200, { 'Content-Type': 'image/png' }); r.end(png); });
+    res.writeHead(200, { 'Access-Control-Allow-Origin': '*' });
+    res.end('ok');
+  } else if (p === '/secret.html') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(secretHtml('SECRET 4826 ACCOUNT'));
+  } else if (p === '/ko.png') {
     res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' });
     res.end(png);
   } else if (p === '/ko-transparent.png') {
@@ -79,6 +107,9 @@ const img = (src, attrs = 'width="900" height="320"') => `<img id="target" src="
 const PAGES = {
   plain: img(`${IMG_ORIGIN}/ko.png`),
   synthetic: img(`${IMG_ORIGIN}/ko.png?synthetic`),
+  dragsec: img(`${IMG_ORIGIN}/ko.png?dragsec`),
+  // 엄격한 CSP(프레임 금지) 페이지
+  csp: img(`${IMG_ORIGIN}/ko.png?csp`),
   link: `<a href="/navigated">${img(`${IMG_ORIGIN}/ko.png?link`)}</a>`,
   noselect: `<style>* { -webkit-user-select: none !important; user-select: none !important; }</style>
     <script>
@@ -93,6 +124,21 @@ const PAGES = {
     <div style="height: 1400px"></div>`,
   transparent: `<div style="background: #fff">${img(`${IMG_ORIGIN}/ko-transparent.png`)}</div>`,
   auth: img(`${IMG_ORIGIN}/auth.png`),
+  authfind: img(`${IMG_ORIGIN}/auth.png?find`),
+  // 대기열을 느린 이미지로 채워 캡처를 늦춘 뒤, 이미지 위에 다른 출처 문서를 덮는 공격(TOCTOU)
+  queue: `<img id="s1" src="${IMG_ORIGIN}/slow1.png" width="300" height="120" style="position:absolute;left:20px;top:400px">
+    <img id="s2" src="${IMG_ORIGIN}/slow2.png" width="300" height="120" style="position:absolute;left:400px;top:400px">
+    <img id="target" width="900" height="320" style="display:block">
+    <script>
+      fetch('/same-origin-ko.png').then((r) => r.blob()).then((b) => { document.getElementById('target').src = URL.createObjectURL(b); });
+      window.attack = () => {
+        const f = document.createElement('iframe');
+        f.src = '${IMG_ORIGIN}/secret.html';
+        f.style.cssText = 'position:absolute;left:20px;top:20px;width:900px;height:320px;border:0;pointer-events:none';
+        document.body.appendChild(f);
+        f.onload = () => setTimeout(() => fetch('${IMG_ORIGIN}/release'), 500);
+      };
+    </script>`,
   // blob: 주소 이미지 → 서비스 워커가 fetch할 수 없어 captureVisibleTab 으로 처리
   blob: `<img id="target" width="900" height="320">
     <script>
@@ -113,8 +159,16 @@ const pageServer = await listen((req, res) => {
   if (name === 'same-origin-ko.png') {
     res.writeHead(200, { 'Content-Type': 'image/png' });
     res.end(png);
-  } else if (PAGES[name]) {
+  } else if (name === 'embed') {
+    // 아무 페이지나 글자층(layer.html)을 직접 embed 하는 경우
+    const t = new URL(req.url, 'http://x').searchParams.get('t') || '';
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><meta charset="utf-8"><iframe id="f" src="chrome-extension://${EXT_ID}/layer.html?t=${encodeURIComponent(t)}" style="width:600px;height:200px"></iframe>`);
+  } else if (PAGES[name]) {
+    const csp = name === 'csp'
+      ? { 'Content-Security-Policy': "default-src 'none'; img-src *; frame-src 'none'; child-src 'none'; style-src 'unsafe-inline'" }
+      : {};
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...csp });
     res.end(`<!doctype html><meta charset="utf-8"><title>${name}</title><body style="margin: 20px">${PAGES[name]}</body>`);
   } else if (name === 'navigated') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -205,13 +259,18 @@ async function imagePoint(page, ix, iy) {
   }, [ix, iy]);
 }
 
-/** "Live" 글자 위의 맨 위 요소가 글자 레이어(호스트 #__itx_root)인지 — 레이어가 생겼는지 페이지에서 알 수 있는 유일한 신호. */
+/** "Live" 글자 위의 맨 위 요소가 글자층(이전 구조: #__itx_root, 현재: 확장 프레임)인지. 마우스가 그 위에 있을 때만 참. */
 async function layerAtGlyph(page) {
   const p = await imagePoint(page, GLYPHS.live.x, GLYPHS.live.y);
   return page.evaluate(([x, y]) => {
     const el = document.elementFromPoint(x, y);
-    return !!el && el.id === '__itx_root';
+    return !!el && (el.id === '__itx_root' || (el.tagName === 'IFRAME' && el.src.startsWith('chrome-extension://')));
   }, [p.x, p.y]);
+}
+
+/** 글자층 프레임(확장 출처)을 Playwright로 찾습니다(시험 판정용). */
+function layerFrame(page) {
+  return page.frames().find((f) => f.url().startsWith(`chrome-extension://${EXT_ID}/layer.html`));
 }
 
 async function openPage(name) {
@@ -227,17 +286,16 @@ async function openPage(name) {
   return page;
 }
 
-/** 이미지 바깥에서 빠르게 움직여 들어와 글자 없는 곳에 멈춤 → OCR → 레이어가 생길 때까지 기다림. */
+/** 이미지 바깥에서 빠르게 움직여 들어와 글자 없는 곳에 멈춤 → OCR → 글자층이 글자를 받아 그릴 때까지 기다림. */
 async function hoverAndRecognize(page, timeout = 120000) {
+  const before = await worker.evaluate(() => stats.layers);
   const p = await imagePoint(page, GLYPHS.blank.x, GLYPHS.blank.y);
   await page.mouse.move(p.x + 200, p.y + 300);
   await page.mouse.move(p.x, p.y, { steps: 30 });
   const started = Date.now();
-  while (Date.now() - started < timeout) {
-    if (await layerAtGlyph(page)) return Date.now() - started;
-    await page.waitForTimeout(100);
-  }
-  return -1;
+  if (!(await waitLayer(page, before, timeout))) return -1;
+  await page.waitForTimeout(300); // 프레임이 글자를 그리고 준비 신호를 보낼 시간
+  return Date.now() - started;
 }
 
 async function dragCopy(page, from, to) {
@@ -247,7 +305,10 @@ async function dragCopy(page, from, to) {
   });
   const a = await imagePoint(page, from[0], from[1]);
   const b = await imagePoint(page, to[0], to[1]);
-  await page.mouse.move(a.x, a.y);
+  // 사람처럼 글자 위로 옮겨 와(커서가 I-beam으로 바뀐 뒤) 누릅니다.
+  await page.mouse.move(a.x + 6, a.y, { steps: 3 });
+  await page.mouse.move(a.x, a.y, { steps: 2 });
+  await page.waitForTimeout(120);
   await page.mouse.down();
   await page.mouse.move((a.x + b.x) / 2, (a.y + b.y) / 2, { steps: 8 });
   await page.mouse.move(b.x, b.y, { steps: 8 });
@@ -275,7 +336,150 @@ const MULTI = [[GLYPHS.line1.left + 1, GLYPHS.line1.midY], [GLYPHS.line2.right +
 // ---------------------------------------------------------------------------
 // 시험
 
+/** 확장이 만든 글자(OCR 결과)를 확장 안에서 모읍니다(시험 판정용). 서비스 워커의 진단용 기록 + 페이지 문서 안 글자층(있다면). */
+async function producedText(page) {
+  const fromWorker = await worker.evaluate(() => (typeof recentTexts !== 'undefined' ? recentTexts.join('\n') : ''));
+  const cdp = await context.newCDPSession(page);
+  const { root } = await cdp.send('DOM.getDocument', { depth: -1, pierce: true });
+  const out = [];
+  const walk = (n, inLayer) => {
+    const mine = inLayer || (n.attributes && n.attributes.includes('__itx_root'));
+    if (mine && n.nodeType === 3) out.push(n.nodeValue);
+    for (const c of [...(n.children || []), ...(n.shadowRoots || []), ...(n.contentDocument ? [n.contentDocument] : [])]) walk(c, mine);
+  };
+  walk(root, false);
+  await cdp.detach();
+  return `${fromWorker}\n${out.join(' ')}`;
+}
+
+/** 레이어가 생겼는지: 서비스 워커가 글자층에 결과를 넘긴 횟수가 늘었거나, (이전 구조) 글자 위 맨 위 요소가 #__itx_root. */
+async function waitLayer(page, before, timeout = 30000) {
+  const started = Date.now();
+  while (Date.now() - started < timeout) {
+    const served = await worker.evaluate(() => (typeof stats.layers === 'number' ? stats.layers : -1));
+    if (served > before) return true;
+    if (await layerAtGlyph(page)) return true;
+    await page.waitForTimeout(100);
+  }
+  return false;
+}
+
+async function securityCases() {
+  {
+    // B1: 페이지 스크립트가 사용자 선택 없이 window.find + Selection.modify 로 글자층을 읽으려는 시도
+    const layersBefore = await worker.evaluate(() => (typeof stats.layers === 'number' ? stats.layers : -1));
+    const page = await openPage('authfind');
+    const p = await imagePoint(page, GLYPHS.blank.x, GLYPHS.blank.y);
+    await page.mouse.move(p.x + 200, p.y + 300);
+    await page.mouse.move(p.x, p.y, { steps: 30 });
+    const ready = await waitLayer(page, layersBefore);
+    await page.waitForTimeout(500);
+    const got = await page.evaluate(() => {
+      const sel = getSelection();
+      const out = [];
+      for (const c of 'aeiou0123456789이가다는의에를스트'.split('')) {
+        sel.removeAllRanges();
+        if (window.find(c, false, false, true)) {
+          sel.collapseToStart(); sel.modify('extend', 'forward', 'documentboundary'); out.push(sel.toString());
+          sel.collapseToStart(); sel.modify('extend', 'backward', 'documentboundary'); out.push(sel.toString());
+        }
+      }
+      sel.removeAllRanges();
+      sel.selectAllChildren(document.documentElement); out.push(sel.toString());
+      sel.removeAllRanges();
+      return out.join(' | ');
+    });
+    const leaked = /드래그|Live|2026|가격/.test(got);
+    record('[보안] 페이지 스크립트가 window.find+modify로 글자층을 읽지 못함', ready && !leaked, `레이어 ${ready ? '생성됨' : '안 생김'} | 페이지가 읽은 글자: ${JSON.stringify(got.slice(0, 160))}`);
+    await page.close();
+  }
+  {
+    // 실제 드래그 중·후에 페이지의 getSelection()이 비어 있어야 함
+    const layersBefore = await worker.evaluate(() => (typeof stats.layers === 'number' ? stats.layers : -1));
+    const page = await openPage('dragsec');
+    const p = await imagePoint(page, GLYPHS.blank.x, GLYPHS.blank.y);
+    await page.mouse.move(p.x + 200, p.y + 300);
+    await page.mouse.move(p.x, p.y, { steps: 30 });
+    const ready = await waitLayer(page, layersBefore);
+    await page.waitForTimeout(300);
+    const a = await imagePoint(page, MULTI[0][0], MULTI[0][1]);
+    const b = await imagePoint(page, MULTI[1][0], MULTI[1][1]);
+    await page.mouse.move(a.x, a.y, { steps: 5 });
+    await page.waitForTimeout(150);
+    const topBefore = await page.evaluate(([x, y]) => {
+      const el = document.elementFromPoint(x, y);
+      const fs = [...document.querySelectorAll('#__itx_root iframe')].map((f) => `${f.style.pointerEvents}@${JSON.stringify(f.getBoundingClientRect().toJSON())}`);
+      return `${el ? el.tagName : 'none'} a=${Math.round(x)},${Math.round(y)} frames=${fs.join(';')}`;
+    }, [a.x, a.y]);
+    await page.mouse.down();
+    await page.mouse.move(b.x, b.y, { steps: 10 });
+    const during = await page.evaluate(() => window.getSelection().toString());
+    await page.mouse.up();
+    const after = await page.evaluate(() => window.getSelection().toString());
+    const lf = layerFrame(page);
+    const inLayer = lf ? await lf.evaluate(() => String(window.getSelection())) : 'no-frame';
+    await page.keyboard.press('ControlOrMeta+c');
+    const clipboard = await page.evaluate(() => navigator.clipboard.readText());
+    record('[보안] 드래그 중·후 페이지 getSelection()은 비어 있고, 복사는 됨', ready && during === '' && after === '' && clipboard === TWO_LINES,
+      `드래그 중 ${JSON.stringify(during)} | 후 ${JSON.stringify(after)} | 클립보드 ${JSON.stringify(clipboard)} | (진단) 누르기 전 맨 위 ${topBefore}, 글자층 안 선택 ${JSON.stringify(inLayer)}`);
+    await page.close();
+  }
+  {
+    // H1(TOCTOU): 대기열을 채워 캡처를 늦춘 뒤 다른 출처 iframe을 덮어도 그 내용이 인식되면 안 됨
+    const page = await openPage('queue');
+    await page.waitForFunction(() => [...document.images].every((e) => e.complete && e.naturalWidth > 0));
+    await page.mouse.move(1000, 700);
+    await page.mouse.move(150, 460, { steps: 10 });
+    await page.waitForTimeout(800);
+    await page.mouse.move(550, 460, { steps: 10 });
+    await page.waitForTimeout(800);
+    const t = await imagePoint(page, GLYPHS.blank.x, GLYPHS.blank.y);
+    await page.mouse.move(t.x, t.y, { steps: 10 });
+    await page.waitForTimeout(1500);
+    await page.evaluate(() => window.attack());
+    await page.waitForTimeout(6000);
+    const text = await producedText(page);
+    record('[보안] 캡처 지연 후 덮은 다른 출처 iframe 내용을 인식하지 않음(TOCTOU)', !/SECRET|4826|ACCOUNT/.test(text),
+      `확장이 만든 글자에 SECRET 포함: ${/SECRET|4826|ACCOUNT/.test(text)}`);
+    await page.close();
+    held.splice(0).forEach((r) => { r.writeHead(200, { 'Content-Type': 'image/png' }); r.end(png); });
+  }
+  {
+    // 엄격한 CSP(frame-src 'none') 페이지에서도 글자층이 뜨는지(안 뜨면 글자층 없이 실패해야 함)
+    const page = await openPage('csp');
+    if (await recognized(page, '[CSP] frame-src \'none\' 페이지')) {
+      checkCopy('[CSP] frame-src \'none\' 페이지: 여러 줄 드래그 → Cmd+C', await dragCopy(page, ...MULTI), TWO_LINES);
+    }
+    await page.close();
+  }
+  {
+    // 다른 탭의 토큰을 가진 페이지가 layer.html을 직접 embed 해도 글자를 받지 못함
+    const token = await worker.evaluate(() => issueToken(987654321, { lines: [{ text: 'OTHER TAB SECRET', x: 0, y: 0, w: 1, h: 0.5 }] }));
+    const before = await worker.evaluate(() => stats.layers);
+    const page = await context.newPage();
+    await page.goto(`${PAGE_ORIGIN}/embed?t=${token}`);
+    await page.waitForTimeout(1500);
+    const after = await worker.evaluate(() => stats.layers);
+    const still = await worker.evaluate((t) => tokens.has(t), token);
+    const f = layerFrame(page);
+    const shown = f ? await f.evaluate(() => document.body.textContent) : '';
+    record('[보안] 다른 탭용 토큰으로 layer.html을 직접 embed 해도 글자를 받지 못함', after === before && !shown.includes('SECRET'),
+      JSON.stringify({ served: after - before, tokenStillUnused: still, frameText: shown }));
+    await page.close();
+  }
+  {
+    // H2: 리디렉션으로 loopback 주소를 요청하게 만드는 우회
+    serverLog.loopbackHit = false;
+    const code = await worker.evaluate((u) => ocrUrl(u).then(() => 'fetched', (e) => e.code), `${IMG_ORIGIN}/redir`);
+    await new Promise((r) => setTimeout(r, 300));
+    record('[보안] 302 리디렉션으로 loopback 주소를 요청하지 않음', !serverLog.loopbackHit && code === 'need-capture',
+      JSON.stringify({ code, loopbackHit: serverLog.loopbackHit }));
+  }
+}
+
 try {
+  await securityCases();
+  if (process.env.SECURITY_ONLY === '1') throw new Error('SECURITY_ONLY');
   {
     const before = await stats();
     const page = await openPage('plain');
@@ -284,30 +488,42 @@ try {
       record('plain: 서비스 워커 fetch 경로로 인식(캡처 아님)', after.url === before.url + 1 && after.capture === before.capture, JSON.stringify({ before, after }));
       checkCopy('plain: 한 줄 일부 드래그 → Cmd+C', await dragCopy(page, ...PARTIAL), 'Live Text 2026');
       checkCopy('plain: 여러 줄 드래그 → Cmd+C', await dragCopy(page, ...MULTI), TWO_LINES);
+      // 글자 위: 페이지에서 보이는 맨 위 요소는 글자층 프레임, 그 프레임 안의 커서는 I-beam
       const live = await imagePoint(page, GLYPHS.live.x, GLYPHS.live.y);
+      await page.mouse.move(live.x - 3, live.y);
       await page.mouse.move(live.x, live.y);
-      // 글자 span은 closed shadow 안에 있어 페이지에서는 볼 수 없으므로, DevTools 프로토콜로 그 지점의 실제 요소를 확인합니다.
-      const cdp = await context.newCDPSession(page);
-      await cdp.send('DOM.getDocument', { depth: -1, pierce: true });
-      await cdp.send('CSS.enable');
-      const hit = await cdp.send('DOM.getNodeForLocation', { x: Math.round(live.x), y: Math.round(live.y), includeUserAgentShadowDOM: true });
-      const { computedStyle } = await cdp.send('CSS.getComputedStyleForNode', { nodeId: hit.nodeId });
-      const { node } = await cdp.send('DOM.describeNode', { nodeId: hit.nodeId });
-      const cursor = (computedStyle.find((p) => p.name === 'cursor') || {}).value;
-      record('글자 위 커서가 I-beam(text)', cursor === 'text', `${node.localName}.${(node.attributes || []).join(' ')} cursor=${cursor}`);
-      await cdp.detach();
-      // (b) 페이지 스크립트가 오버레이 글자를 읽을 수 없음
+      await page.waitForTimeout(100);
+      const onTop = await layerAtGlyph(page);
+      const lf = layerFrame(page);
+      const fr = await page.evaluate(() => document.querySelector('#__itx_root iframe').getBoundingClientRect().toJSON());
+      const cursor = lf ? await lf.evaluate(([x, y]) => { const el = document.elementFromPoint(x, y); return el ? `${el.className}:${getComputedStyle(el).cursor}` : 'none'; }, [live.x - fr.x, live.y - fr.y]) : 'no-frame';
+      record('글자 위에서 글자층이 마우스를 받고 커서가 I-beam(text)', onTop && /:text$/.test(cursor), `맨 위 프레임 ${onTop} | ${cursor}`);
+      // 페이지 스크립트가 글자층 내용을 읽을 수 없음
       const leak = await page.evaluate(() => {
-        const root = document.getElementById('__itx_root');
+        const frameEl = document.querySelector('#__itx_root iframe');
+        let doc = 'no-frame';
+        try { doc = frameEl ? String(frameEl.contentDocument) : 'no-frame'; } catch (e) { doc = 'throws'; }
         return {
-          shadowRoot: root ? (root.shadowRoot === null ? 'null' : 'open') : 'no-root',
+          frameDocument: doc,
           inTextContent: document.documentElement.textContent.includes('드래그해서'),
           inInnerText: document.documentElement.innerText.includes('드래그해서'),
-          spans: document.querySelectorAll('.itx-word, .itx-line').length,
+          find: window.find('드래그해서'),
         };
       });
-      record('페이지 스크립트가 글자 레이어 내용을 읽을 수 없음(closed shadow)',
-        leak.shadowRoot === 'null' && !leak.inTextContent && !leak.inInnerText && leak.spans === 0, JSON.stringify(leak));
+      record('페이지 스크립트가 글자층 내용을 읽을 수 없음(다른 출처 프레임)',
+        (leak.frameDocument === 'null' || leak.frameDocument === 'throws') && !leak.inTextContent && !leak.inInnerText && !leak.find, JSON.stringify(leak));
+      // 글자 없는 곳에서는 글자층이 마우스를 받지 않음(우클릭 대상이 이미지)
+      const blankPt = await imagePoint(page, GLYPHS.blank.x, GLYPHS.blank.y);
+      await page.mouse.move(blankPt.x, blankPt.y, { steps: 5 });
+      await page.waitForTimeout(150);
+      await page.evaluate(() => {
+        window.__ctx = null;
+        window.addEventListener('contextmenu', (e) => { e.preventDefault(); window.__ctx = e.target.tagName; }, { once: true, capture: true });
+      });
+      await page.mouse.click(blankPt.x, blankPt.y, { button: 'right' });
+      await page.waitForTimeout(150);
+      const ctxTarget = await page.evaluate(() => window.__ctx);
+      record('글자 없는 곳 우클릭은 이미지가 받음(컨텍스트 메뉴)', ctxTarget === 'IMG', String(ctxTarget));
     }
     await page.close();
   }
@@ -419,6 +635,16 @@ try {
       'http://169.254.169.254/latest/meta-data',
       'http://[fe80::1]/a.png',
       'http://[::ffff:127.0.0.1]/a.png',
+      'http://[::127.0.0.1]/a.png',
+      'http://[64:ff9b::7f00:1]/a.png',
+      'http://[2002:7f00:1::]/a.png',
+      'http://[fec0::1]/a.png',
+      'http://intranet/a.png',
+      'http://printer.lan/a.png',
+      'http://router.home.arpa/a.png',
+      'http://svc.internal/a.png',
+      'http://mac.local/a.png',
+      'http://2130706433/a.png',
       'file:///etc/hosts',
       'chrome://settings',
     ];
@@ -431,7 +657,7 @@ try {
   }
   await missingHostCase();
 } catch (e) {
-  record('시험 실행 중 오류', false, String(e && e.stack || e));
+  if (e.message !== 'SECURITY_ONLY') record('시험 실행 중 오류', false, String(e && e.stack || e));
 }
 await finish();
 

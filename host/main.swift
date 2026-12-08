@@ -140,6 +140,27 @@ func prewarm() {
     try? VNImageRequestHandler(cgImage: image, options: [:]).perform([makeRequest()])
 }
 
+/// Chrome은 host → Chrome 메시지를 1 MB까지만 받습니다. 넘을 것 같으면 단어별 상자를 빼고, 그래도 크면 오류로 돌려줍니다.
+let maxOutgoing = 1_000_000
+
+func encodedSize(_ object: [String: Any]) -> Int {
+    return (try? JSONSerialization.data(withJSONObject: object).count) ?? Int.max
+}
+
+func fitToLimit(_ result: [String: Any], id: Any) -> [String: Any] {
+    if encodedSize(result) <= maxOutgoing { return result }
+    var slim = result
+    if let lines = result["lines"] as? [[String: Any]] {
+        slim["lines"] = lines.map { line -> [String: Any] in
+            var l = line
+            l.removeValue(forKey: "words")
+            return l
+        }
+    }
+    if encodedSize(slim) <= maxOutgoing { return slim }
+    return ["id": id, "error": "인식 결과가 너무 큽니다"]
+}
+
 // MARK: - 입력
 
 func readExactly(_ count: Int) -> Data? {
@@ -174,7 +195,7 @@ func handle(_ payload: Data) {
         do {
             var result = try autoreleasepool { try recognize(imageData: imageData) }
             result["id"] = id
-            send(result)
+            send(fitToLimit(result, id: id))
         } catch let e as HostError {
             send(["id": id, "error": e.message])
         } catch {

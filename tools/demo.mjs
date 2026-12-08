@@ -1,6 +1,7 @@
 // 데모 GIF(docs/demo.gif)와 스토어 스크린샷(docs/store/*.png)을 만듭니다.
 // 실제 확장 + 실제 native host로 동작하는 화면을 녹화합니다. 녹화에는 마우스 커서가 찍히지 않으므로
-// 시험 페이지에 커서 표시용 요소만 넣습니다(모양은 그 지점의 실제 CSS cursor 값을 따름).
+// 시험 페이지에 커서 표시용 요소만 넣고, 이 스크립트가 마우스를 움직일 때마다 그 위치로 옮깁니다.
+// 모양은 그 지점의 실제 상태를 따릅니다(글자층 프레임이 마우스를 받고 있거나 CSS cursor가 text이면 I-beam).
 //
 // 실행: npm run demo   (ffmpeg 필요)
 
@@ -21,8 +22,8 @@ const H = 800;
 // 데모용 이미지를 직접 그립니다(시험용 ko.png와 같은 방식, 문구만 다름).
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'itx-demo-'));
 const demoPng = path.join(tmp, 'demo.png');
-execFileSync('swift', [path.join(ROOT, 'test', 'fixtures', 'mk.swift'), demoPng,
-  '이미지 안의 글자를 드래그해서 복사', 'Image Text 2026 데모 문장입니다', '가격: 12,900원 (부가세 포함)'], { stdio: 'ignore' });
+const LINES = ['이미지 안의 글자를 드래그해서 복사', 'Image Text 2026 데모 문장입니다', '가격: 12,900원 (부가세 포함)'];
+execFileSync('swift', [path.join(ROOT, 'test', 'fixtures', 'mk.swift'), demoPng, ...LINES], { stdio: 'ignore' });
 const png = fs.readFileSync(demoPng);
 
 function listen(handler) {
@@ -42,13 +43,15 @@ const IMG = `http://img.site.test:${imageServer.address().port}/demo.png`;
 const CURSOR_SCRIPT = `
   const c = document.createElement('div');
   c.id = 'demo-cursor';
+  c.className = 'arrow';
   document.documentElement.appendChild(c);
-  window.addEventListener('mousemove', (e) => {
-    c.style.left = e.clientX + 'px';
-    c.style.top = e.clientY + 'px';
-    const el = document.elementFromPoint(e.clientX, e.clientY);
-    c.className = el && getComputedStyle(el).cursor === 'text' ? 'ibeam' : 'arrow';
-  }, true);`;
+  window.__setCursor = (x, y) => {
+    c.style.left = x + 'px';
+    c.style.top = y + 'px';
+    const el = document.elementFromPoint(x, y);
+    const ibeam = el && ((el.tagName === 'IFRAME' && el.src.startsWith('chrome-extension://')) || getComputedStyle(el).cursor === 'text');
+    c.className = ibeam ? 'ibeam' : 'arrow';
+  };`;
 
 const HTML = `<!doctype html><meta charset="utf-8"><title>Image Text 데모</title>
 <style>
@@ -109,6 +112,19 @@ const startedAt = Date.now();
 await page.goto(PAGE);
 await page.waitForFunction(() => document.getElementById('target').complete);
 
+let mouse = { x: 0, y: 0 };
+/** 마우스를 옮기면서 커서 표시도 함께 옮깁니다. */
+async function moveTo(x, y, steps = 1) {
+  const from = mouse;
+  for (let i = 1; i <= steps; i++) {
+    const px = from.x + ((x - from.x) * i) / steps;
+    const py = from.y + ((y - from.y) * i) / steps;
+    await page.mouse.move(px, py);
+    await page.evaluate(([cx, cy]) => window.__setCursor(cx, cy), [px, py]);
+  }
+  mouse = { x, y };
+}
+
 async function imagePoint(ix, iy) {
   return page.evaluate(([ix, iy]) => {
     const r = document.getElementById('target').getBoundingClientRect();
@@ -117,35 +133,32 @@ async function imagePoint(ix, iy) {
 }
 
 // 1) 이미지 위로 마우스 이동 → OCR
-await page.mouse.move(1100, 700);
+await moveTo(1100, 700);
 await page.waitForTimeout(700);
 const hover = await imagePoint(780, 290);
-await page.mouse.move(hover.x, hover.y, { steps: 25 });
-// 글자 레이어는 closed shadow 안에 있으므로, 글자 위치의 맨 위 요소가 레이어 호스트가 될 때까지 기다립니다.
-const glyph = await imagePoint(60, 66);
-await page.waitForFunction(([x, y]) => {
-  const el = document.elementFromPoint(x, y);
-  return el && el.id === '__itx_root';
-}, [glyph.x, glyph.y], { timeout: 60000 });
+const layersBefore = await worker.evaluate(() => stats.layers);
+await moveTo(hover.x, hover.y, 25);
+// 글자층 프레임이 글자를 받아 갈 때까지 기다립니다.
+for (let i = 0; i < 600 && (await worker.evaluate(() => stats.layers)) === layersBefore; i++) await page.waitForTimeout(100);
 await page.waitForTimeout(500);
 
 // 2) 두 줄 드래그
 const a = await imagePoint(41, 66);
 const b = await imagePoint(700, 156);
-await page.mouse.move(a.x, a.y, { steps: 25 });
+await moveTo(a.x, a.y, 25);
 await page.waitForTimeout(400);
 await page.mouse.down();
-await page.mouse.move(b.x, b.y, { steps: 45 });
+await moveTo(b.x, b.y, 45);
 await page.mouse.up();
 await page.waitForTimeout(700);
-const selected = await page.evaluate(() => window.getSelection().toString());
+const selected = LINES.slice(0, 2).join('\n');
 await page.screenshot({ path: path.join(DOCS, 'store', 'screenshot-1.png') });
 
 // 3) 복사 → 입력칸에 붙여넣기
 await page.keyboard.press('ControlOrMeta+c');
 await page.waitForTimeout(300);
 const box = await page.locator('#paste').boundingBox();
-await page.mouse.move(box.x + 120, box.y + 50, { steps: 25 });
+await moveTo(box.x + 120, box.y + 50, 25);
 await page.mouse.click(box.x + 120, box.y + 50);
 await page.waitForTimeout(300);
 await page.keyboard.press('ControlOrMeta+v');
@@ -161,7 +174,7 @@ imageServer.close();
 pageServer.close();
 
 if (pasted !== selected || !pasted.includes('\n')) {
-  throw new Error(`붙여넣은 글자가 선택과 다릅니다: ${JSON.stringify({ selected, pasted })}`);
+  throw new Error(`붙여넣은 글자가 기대와 다릅니다: ${JSON.stringify({ selected, pasted })}`);
 }
 
 const webm = await video.path();

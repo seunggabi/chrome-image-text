@@ -1,11 +1,16 @@
-// 서비스 워커: 이미지 바이트를 가져와 native host(OCR)에 보내고 결과를 콘텐츠 스크립트에 돌려줍니다.
-// - 콘텐츠 스크립트의 canvas는 교차 출처 이미지에서 오염되므로, 이미지는 여기서 <all_urls> 권한으로 fetch 합니다.
-//   보안: 악의적인 페이지가 임의 주소를 요청할 수 있다고 가정합니다. 그래서 쿠키 없이(credentials: 'omit')
-//   http(s)·data: 주소만 가져오고, loopback·사설·link-local 주소는 가져오지 않습니다.
-// - fetch할 수 없는 경우(blob:, canvas, CSS 배경, 인증이 필요한 이미지 등)는 captureVisibleTab으로
-//   화면의 해당 영역을 잘라 씁니다. 캡처는 최상위 프레임이 요청했고 그 탭이 여전히 활성 탭일 때만 합니다.
-// - host에는 항상 PNG로 다시 인코딩해서 보냅니다(host가 공격자가 만든 원본 바이트를 직접 디코드하지 않게).
-// - host와는 connectNative 포트 하나를 계속 유지하고, 끊기면 다음 요청 때 다시 연결합니다.
+// 서비스 워커: 이미지를 native host(OCR)에 보내고, 인식한 글자를 확장 출처의 글자층(layer.html)에만 넘깁니다.
+//
+// 보안 원칙(악의적인 페이지를 전제로 함)
+// - 인식한 글자는 페이지 문서에 넣지 않습니다. 콘텐츠 스크립트에는 글자 없이 줄 상자 위치와 일회용 토큰만 주고,
+//   글자는 그 토큰을 가진 같은 탭의 layer.html 프레임(확장 출처, 페이지가 읽을 수 없음)에만 한 번 넘깁니다.
+// - 이미지는 쿠키 없이(credentials: 'omit'), 리디렉션 없이(redirect: 'error'), 시간·크기 제한을 두고 가져옵니다.
+//   주소에 적힌 호스트 이름이 loopback·사설·link-local 등 내부망을 가리키면 가져오지 않습니다.
+//   (공개 도메인이 DNS로 사설 주소에 풀리는 경우는 막지 못합니다.)
+// - 가져올 수 없는 이미지(blob:, canvas, CSS 배경, 로그인해야 보이는 이미지 등)는 captureVisibleTab으로 화면의
+//   그 영역을 잘라 씁니다. 캡처는 최상위 프레임 요청만, 그 탭이 여전히 활성 탭일 때만, 대기열을 거치지 않고 즉시 하며,
+//   캡처 직후 콘텐츠 스크립트에 다른 프레임이 겹치지 않았는지 다시 확인해 달라졌으면 결과를 버립니다.
+// - host에는 항상 흰 배경에 합성한 불투명 PNG로 다시 인코딩해 보냅니다.
+// - host와는 connectNative 포트 하나를 유지하고, 끊기면 다음 요청 때 다시 연결합니다. 오래 쓰지 않으면 끊어 host를 끝냅니다.
 
 const HOST_NAME = 'com.seunggabi.image_text';
 
@@ -17,11 +22,16 @@ const MAX_EDGE = 4096;
 // 첫 요청은 Vision 모델을 불러오느라 30초 가까이 걸릴 수 있습니다.
 const OCR_TIMEOUT_MS = 120000;
 const PING_TIMEOUT_MS = 10000;
+const FETCH_TIMEOUT_MS = 20000;
+const MAX_FETCH_BYTES = 50 * 1024 * 1024;
+const HOST_IDLE_MS = 5 * 60 * 1000;
 const MAX_CONCURRENT = 2;
 const CACHE_LIMIT = 200;
+const TOKEN_TTL_MS = 60000;
 
-// 시험·진단용 성공 횟수(어느 경로로 인식했는지). 페이지에서는 읽을 수 없습니다.
-const stats = { url: 0, capture: 0 };
+// 시험·진단용 기록. 확장 안에만 있으며 페이지에서는 읽을 수 없습니다.
+const stats = { url: 0, capture: 0, layers: 0, discarded: 0 };
+const recentTexts = []; // 최근 인식 결과 글자(최대 20개, 메모리에만)
 
 class OcrError extends Error {
   constructor(message, code) {
@@ -36,11 +46,23 @@ class OcrError extends Error {
 let port = null;
 let nextId = 1;
 const pending = new Map();
+let idleTimer = 0;
 
 function errorCodeFor(message) {
   if (/not found/i.test(message)) return 'host-missing';
   if (/forbidden/i.test(message)) return 'host-forbidden';
   return 'host-disconnected';
+}
+
+function scheduleIdleDisconnect() {
+  clearTimeout(idleTimer);
+  if (pending.size) return;
+  idleTimer = setTimeout(() => {
+    if (port && !pending.size) {
+      port.disconnect(); // host는 stdin이 닫히면 끝납니다
+      port = null;
+    }
+  }, HOST_IDLE_MS);
 }
 
 function connect() {
@@ -52,6 +74,7 @@ function connect() {
     clearTimeout(entry.timer);
     if (msg.error) entry.reject(new OcrError(msg.error, 'host-error'));
     else entry.resolve(msg);
+    scheduleIdleDisconnect();
   });
   p.onDisconnect.addListener(() => {
     const message = (chrome.runtime.lastError && chrome.runtime.lastError.message) || 'native host 연결이 끊겼습니다';
@@ -66,11 +89,13 @@ function connect() {
 }
 
 function callHost(message, timeoutMs) {
+  clearTimeout(idleTimer);
   if (!port) port = connect();
   const id = nextId++;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pending.delete(id);
+      scheduleIdleDisconnect();
       reject(new OcrError('native host 응답 시간 초과', 'timeout'));
     }, timeoutMs);
     pending.set(id, { resolve, reject, timer });
@@ -86,7 +111,7 @@ function callHost(message, timeoutMs) {
 }
 
 // ---------------------------------------------------------------------------
-// 동시 실행 제한
+// 동시 실행 제한(주소로 가져오는 이미지에만 적용. 화면 캡처는 즉시 실행)
 
 let running = 0;
 const queue = [];
@@ -159,25 +184,103 @@ async function prepareImage(blob) {
   }
 }
 
-async function ocrBlob(blob) {
-  return callHost({ image: await prepareImage(blob) }, OCR_TIMEOUT_MS);
+/** 위→아래, 같은 줄 높이면 왼→오른쪽 순서로 정렬하고 형식을 정리합니다. */
+function orderLines(lines) {
+  const num = (v) => (Number.isFinite(v) ? v : 0);
+  const sorted = (Array.isArray(lines) ? lines : [])
+    .filter((l) => l && typeof l.text === 'string' && l.text.trim() && l.w > 0 && l.h > 0)
+    .map((l) => ({
+      text: l.text,
+      x: num(l.x), y: num(l.y), w: num(l.w), h: num(l.h),
+      words: Array.isArray(l.words)
+        ? l.words.filter((w) => w && typeof w.text === 'string').map((w) => ({ text: w.text, x: num(w.x), y: num(w.y), w: num(w.w), h: num(w.h) }))
+        : undefined,
+    }))
+    .sort((a, b) => a.y - b.y);
+  const rows = [];
+  for (const line of sorted) {
+    const center = line.y + line.h / 2;
+    const row = rows[rows.length - 1];
+    if (row && Math.abs(center - row.center) < Math.min(row.h, line.h) / 2) row.items.push(line);
+    else rows.push({ center, h: line.h, items: [line] });
+  }
+  return rows.flatMap((r) => r.items.sort((a, b) => a.x - b.x));
 }
 
-/** loopback·사설·link-local 등 내부망 주소인지(호스트 이름이 IP 문자열이거나 localhost인 경우). */
-function isInternalHost(hostname) {
-  const h = hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h === '') return true;
-  const v4 = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+async function ocrBlob(blob) {
+  const raw = await callHost({ image: await prepareImage(blob) }, OCR_TIMEOUT_MS);
+  const lines = orderLines(raw.lines);
+  recentTexts.push(lines.map((l) => l.text).join('\n'));
+  while (recentTexts.length > 20) recentTexts.shift();
+  return { lines };
+}
+
+// ---------------------------------------------------------------------------
+// 주소 검사
+
+function parseIPv4(h) {
+  const m = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  return m ? m.slice(1).map(Number) : null;
+}
+
+/** IPv6 문자열 → 16바이트 배열(못 읽으면 null). URL 파서가 정규화한 형태를 받습니다. */
+function parseIPv6(h) {
+  let s = h;
+  let tail = [];
+  const v4 = s.match(/^(.*:)(\d+\.\d+\.\d+\.\d+)$/);
   if (v4) {
-    const [a, b] = [Number(v4[1]), Number(v4[2])];
-    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
-      || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224;
+    const b = parseIPv4(v4[2]);
+    if (!b) return null;
+    tail = [(b[0] << 8) | b[1], (b[2] << 8) | b[3]];
+    s = v4[1].endsWith('::') ? v4[1] : v4[1].slice(0, -1);
   }
-  if (h.includes(':')) {
-    // IPv6: ::, ::1, fc00::/7(고유 로컬), fe80::/10(link-local), ::ffff:IPv4(매핑 주소)
-    if (h === '::' || h === '::1' || /^f[cd]/.test(h) || /^fe[89ab]/.test(h) || h.startsWith('::ffff:')) return true;
+  const parts = s.split('::');
+  if (parts.length > 2) return null;
+  const parse = (part) => (part ? part.split(':').map((x) => (/^[0-9a-f]{1,4}$/.test(x) ? parseInt(x, 16) : NaN)) : []);
+  const a = parse(parts[0]);
+  let groups;
+  if (parts.length === 2) {
+    const b = [...parse(parts[1]), ...tail];
+    const fill = 8 - a.length - b.length;
+    if (fill < 0) return null;
+    groups = [...a, ...new Array(fill).fill(0), ...b];
+  } else {
+    groups = [...a, ...tail];
   }
+  if (groups.length !== 8 || groups.some((g) => !Number.isInteger(g) || g < 0 || g > 0xffff)) return null;
+  return groups.flatMap((g) => [g >> 8, g & 0xff]);
+}
+
+function isInternalIPv4([a, b]) {
+  return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || (a === 198 && (b === 18 || b === 19)) || a >= 224;
+}
+
+function isInternalIPv6(bytes) {
+  const zero = (from, to) => bytes.slice(from, to).every((x) => x === 0);
+  if (zero(0, 10) && bytes[10] === 0xff && bytes[11] === 0xff) return isInternalIPv4(bytes.slice(12)); // ::ffff:a.b.c.d
+  if (zero(0, 12)) return true; // ::, ::1, IPv4 호환 ::a.b.c.d
+  if (bytes[0] === 0x00 && bytes[1] === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b) return true; // 64:ff9b::/96 (NAT64)
+  if (bytes[0] === 0x20 && bytes[1] === 0x02) return true; // 2002::/16 (6to4)
+  if ((bytes[0] & 0xfe) === 0xfc) return true; // fc00::/7 (고유 로컬)
+  if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0x80) return true; // fe80::/10 (link-local)
+  if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0xc0) return true; // fec0::/10 (site-local, 폐기됨)
+  if (bytes[0] === 0xff) return true; // 멀티캐스트
   return false;
+}
+
+/** 주소에 적힌 호스트 이름이 내부망(loopback·사설·link-local·로컬 이름 등)을 가리키는지. */
+function isInternalHost(hostname) {
+  const h = hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
+  if (!h) return true;
+  if (h.includes(':')) {
+    const bytes = parseIPv6(h);
+    return !bytes || isInternalIPv6(bytes);
+  }
+  const v4 = parseIPv4(h);
+  if (v4) return isInternalIPv4(v4);
+  if (!h.includes('.')) return true; // 점 없는 이름(사내 이름 등)
+  return /(^|\.)(localhost|localdomain|local|lan|internal|intranet|home\.arpa|home|corp|private)$/.test(h);
 }
 
 /** 서비스 워커가 직접 가져와도 되는 주소인지. 안 되면 화면 캡처로 처리합니다. */
@@ -193,14 +296,52 @@ function checkFetchable(src) {
   if (isInternalHost(url.hostname)) throw new OcrError('내부망 주소는 가져오지 않습니다', 'need-capture');
 }
 
-function clean(result) {
-  return { width: result.width, height: result.height, lines: Array.isArray(result.lines) ? result.lines : [] };
+/** 시간·크기 제한을 두고 쿠키 없이 가져옵니다. 리디렉션은 따라가지 않습니다(목적지를 확인할 수 없으므로). */
+async function fetchImage(src) {
+  let response;
+  try {
+    response = await fetch(src, {
+      credentials: 'omit',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+  } catch (e) {
+    throw new OcrError('이미지를 가져오지 못했습니다', 'need-capture');
+  }
+  if (!response.ok) throw new OcrError(`이미지를 가져오지 못했습니다 (HTTP ${response.status})`, 'need-capture');
+  const declared = Number(response.headers.get('content-length'));
+  if (declared > MAX_FETCH_BYTES) throw new OcrError('이미지가 너무 큽니다', 'need-capture');
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > MAX_FETCH_BYTES) {
+        reader.cancel().catch(() => {});
+        throw new OcrError('이미지가 너무 큽니다', 'need-capture');
+      }
+      chunks.push(value);
+    }
+  } catch (e) {
+    throw e instanceof OcrError ? e : new OcrError('이미지를 가져오지 못했습니다', 'need-capture');
+  }
+  return new Blob(chunks, { type: response.headers.get('content-type') || '' });
 }
 
 // ---------------------------------------------------------------------------
-// src별 결과 캐시
+// 주소별 결과 캐시(긴 data: 주소는 해시로)
 
 const cache = new Map();
+
+async function cacheKey(src) {
+  if (src.length <= 2048) return src;
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(src));
+  return `sha256:${[...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('')}`;
+}
 
 function cached(key, make) {
   if (cache.has(key)) {
@@ -216,28 +357,17 @@ function cached(key, make) {
   return promise;
 }
 
-function ocrUrl(src) {
-  try {
-    checkFetchable(src);
-  } catch (e) {
-    return Promise.reject(e);
-  }
-  return cached(src, () => limited(async () => {
-    let response;
-    try {
-      // 쿠키·인증 정보 없이 가져옵니다. 인증이 필요한 이미지는 실패하고 화면 캡처로 처리됩니다.
-      response = await fetch(src, { credentials: 'omit', redirect: 'follow', referrerPolicy: 'no-referrer' });
-    } catch (e) {
-      throw new OcrError('이미지를 가져오지 못했습니다', 'need-capture');
-    }
-    if (!response.ok) throw new OcrError(`이미지를 가져오지 못했습니다 (HTTP ${response.status})`, 'need-capture');
-    // 리디렉션 끝 주소도 같은 규칙으로 확인합니다.
-    if (response.url) checkFetchable(response.url);
-    const result = clean(await ocrBlob(await response.blob()));
+async function ocrUrl(src) {
+  checkFetchable(src);
+  return cached(await cacheKey(src), () => limited(async () => {
+    const result = await ocrBlob(await fetchImage(src));
     stats.url++;
     return result;
   }));
 }
+
+// ---------------------------------------------------------------------------
+// 화면 캡처
 
 function originOf(url) {
   try {
@@ -247,43 +377,86 @@ function originOf(url) {
   }
 }
 
-/** 보이는 탭 화면에서 rect(CSS px, 뷰포트 기준) 영역을 잘라 OCR 합니다. */
-function ocrCapture(sender, rect, viewportWidth) {
-  return limited(async () => {
-    // 최상위 프레임의 요청만, 그리고 캡처 직전에 그 탭이 여전히 같은 창의 활성 탭이고 같은 출처인지 확인합니다
-    // (다른 탭·다른 사이트의 화면을 캡처하지 않기 위해).
-    const tab = sender.tab;
-    if (!tab || sender.frameId !== 0) throw new OcrError('최상위 프레임에서만 캡처합니다', 'capture-failed');
-    const current = await chrome.tabs.get(tab.id).catch(() => null);
-    if (!current || !current.active || current.windowId !== tab.windowId || originOf(current.url) !== originOf(sender.url)) {
-      throw new OcrError('탭이 바뀌어 캡처하지 않습니다', 'capture-failed');
-    }
-    const win = await chrome.windows.get(tab.windowId).catch(() => null);
-    if (win && win.state === 'minimized') throw new OcrError('창이 최소화되어 있습니다', 'capture-failed');
-    let dataUrl;
-    try {
-      dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
-    } catch (e) {
-      throw new OcrError(`화면을 캡처하지 못했습니다: ${e.message || e}`, 'capture-failed');
-    }
-    const shot = await createImageBitmap(await (await fetch(dataUrl)).blob());
-    try {
-      const scale = shot.width / viewportWidth;
-      const sx = Math.max(0, Math.round(rect.left * scale));
-      const sy = Math.max(0, Math.round(rect.top * scale));
-      const sw = Math.min(shot.width - sx, Math.round(rect.width * scale));
-      const sh = Math.min(shot.height - sy, Math.round(rect.height * scale));
-      if (sw < 4 || sh < 4) throw new OcrError('캡처 영역이 너무 작습니다', 'capture-failed');
-      const canvas = new OffscreenCanvas(sw, sh);
-      canvas.getContext('2d').drawImage(shot, sx, sy, sw, sh, 0, 0, sw, sh);
-      const blob = await canvas.convertToBlob({ type: 'image/png' });
-      const result = clean(await ocrBlob(blob));
-      stats.capture++;
-      return result;
-    } finally {
-      shot.close();
-    }
-  });
+/** 보이는 탭 화면에서 rect(CSS px, 뷰포트 기준) 영역을 잘라 OCR 합니다. 대기열을 거치지 않고 즉시 캡처합니다. */
+async function ocrCapture(sender, rect, viewportWidth, checkId) {
+  // 최상위 프레임의 요청만, 그리고 캡처 직전에 그 탭이 여전히 같은 창의 활성 탭이고 같은 출처인지 확인합니다.
+  const tab = sender.tab;
+  if (!tab || sender.frameId !== 0) throw new OcrError('최상위 프레임에서만 캡처합니다', 'capture-failed');
+  const current = await chrome.tabs.get(tab.id).catch(() => null);
+  if (!current || !current.active || current.windowId !== tab.windowId || originOf(current.url) !== originOf(sender.url)) {
+    throw new OcrError('탭이 바뀌어 캡처하지 않습니다', 'capture-failed');
+  }
+  const win = await chrome.windows.get(tab.windowId).catch(() => null);
+  if (win && win.state === 'minimized') throw new OcrError('창이 최소화되어 있습니다', 'capture-failed');
+  let dataUrl;
+  try {
+    dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+  } catch (e) {
+    throw new OcrError(`화면을 캡처하지 못했습니다: ${e.message || e}`, 'capture-failed');
+  }
+  // 캡처 직후, 그 사이 다른 프레임이 겹치거나 요소가 움직이지 않았는지 콘텐츠 스크립트에 다시 확인합니다.
+  const recheck = await chrome.tabs.sendMessage(tab.id, { type: 'itx-recheck', id: checkId }, { frameId: 0 }).catch(() => null);
+  if (!recheck || recheck.ok !== true) {
+    stats.discarded++;
+    throw new OcrError('캡처하는 동안 화면이 바뀌어 결과를 버렸습니다', 'capture-failed');
+  }
+  const shot = await createImageBitmap(await (await fetch(dataUrl)).blob());
+  let blob;
+  try {
+    const scale = shot.width / viewportWidth;
+    const sx = Math.max(0, Math.round(rect.left * scale));
+    const sy = Math.max(0, Math.round(rect.top * scale));
+    const sw = Math.min(shot.width - sx, Math.round(rect.width * scale));
+    const sh = Math.min(shot.height - sy, Math.round(rect.height * scale));
+    if (sw < 4 || sh < 4) throw new OcrError('캡처 영역이 너무 작습니다', 'capture-failed');
+    const canvas = new OffscreenCanvas(sw, sh);
+    canvas.getContext('2d').drawImage(shot, sx, sy, sw, sh, 0, 0, sw, sh);
+    blob = await canvas.convertToBlob({ type: 'image/png' });
+  } finally {
+    shot.close();
+  }
+  const result = await ocrBlob(blob);
+  stats.capture++;
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// 글자층 토큰: 글자는 같은 탭의 layer.html 프레임이 토큰으로 한 번만 받아 갑니다.
+
+const tokens = new Map();
+const LAYER_URL = chrome.runtime.getURL('layer.html');
+
+function randomToken() {
+  const bytes = crypto.getRandomValues(new Uint8Array(24));
+  return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function issueToken(tabId, result) {
+  const now = Date.now();
+  for (const [k, v] of tokens) if (now - v.created > TOKEN_TTL_MS) tokens.delete(k);
+  const token = randomToken();
+  tokens.set(token, { tabId, lines: result.lines, created: now });
+  return token;
+}
+
+/** 콘텐츠 스크립트에 주는 값: 글자 없이 줄 상자 위치(마우스가 글자 위에 있는지 판단용)와 토큰. */
+function publicResult(tabId, result) {
+  if (!result.lines.length) return { boxes: [], token: null };
+  return {
+    boxes: result.lines.map((l) => ({ x: l.x, y: l.y, w: l.w, h: l.h })),
+    token: issueToken(tabId, result),
+  };
+}
+
+function takeToken(token, sender) {
+  const entry = typeof token === 'string' ? tokens.get(token) : null;
+  if (!entry) return null;
+  // 같은 탭 안의 확장 글자층 프레임만, 한 번만, 유효 시간 안에만
+  if (!sender.tab || sender.tab.id !== entry.tabId || !sender.url || !sender.url.startsWith(LAYER_URL)) return null;
+  tokens.delete(token);
+  if (Date.now() - entry.created > TOKEN_TTL_MS) return null;
+  stats.layers++;
+  return entry.lines;
 }
 
 // ---------------------------------------------------------------------------
@@ -293,6 +466,7 @@ async function hostStatus() {
   const { os } = await chrome.runtime.getPlatformInfo();
   try {
     const pong = await callHost({ ping: true }, PING_TIMEOUT_MS);
+    scheduleIdleDisconnect();
     return { ok: true, os, version: pong.version, platform: pong.platform, ocrLanguage: pong.ocrLanguage };
   } catch (e) {
     return { ok: false, os, error: e.message, code: e.code };
@@ -354,20 +528,34 @@ chrome.runtime.onInstalled.addListener(async (details) => {
 });
 
 // ---------------------------------------------------------------------------
-// 콘텐츠 스크립트 · 옵션 화면과의 메시지
+// 메시지
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  let work;
-  const validRect = msg && msg.rect && ['left', 'top', 'width', 'height'].every((k) => Number.isFinite(msg.rect[k]));
-  if (msg && msg.type === 'ocr-url' && typeof msg.src === 'string') work = ocrUrl(msg.src);
-  else if (msg && msg.type === 'ocr-capture' && sender.tab && validRect && Number.isFinite(msg.viewportWidth) && msg.viewportWidth > 0) {
-    work = ocrCapture(sender, msg.rect, msg.viewportWidth);
+  if (!msg || typeof msg.type !== 'string') return false;
+
+  if (msg.type === 'layer-data') {
+    const lines = takeToken(msg.token, sender);
+    sendResponse(lines ? { ok: true, lines } : { ok: false });
+    return false;
   }
-  else if (msg && msg.type === 'status') work = hostStatus();
-  else if (msg && msg.type === 'open-options') {
+  if (msg.type === 'open-options') {
     chrome.runtime.openOptionsPage();
     return false;
-  } else return false;
+  }
+
+  let work;
+  const tabId = sender.tab && sender.tab.id;
+  const validRect = msg.rect && ['left', 'top', 'width', 'height'].every((k) => Number.isFinite(msg.rect[k]));
+  if (msg.type === 'ocr-url' && typeof msg.src === 'string' && tabId !== undefined) {
+    work = ocrUrl(msg.src).then((r) => publicResult(tabId, r));
+  } else if (msg.type === 'ocr-capture' && tabId !== undefined && validRect && Number.isFinite(msg.viewportWidth) && msg.viewportWidth > 0
+    && typeof msg.checkId === 'string') {
+    work = ocrCapture(sender, msg.rect, msg.viewportWidth, msg.checkId).then((r) => publicResult(tabId, r));
+  } else if (msg.type === 'status') {
+    work = hostStatus();
+  } else {
+    return false;
+  }
 
   work.then(
     (result) => sendResponse(msg.type === 'status' ? result : { ok: true, result }),
