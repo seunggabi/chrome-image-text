@@ -4,6 +4,8 @@
 // - 페이지 로드 때 모든 이미지를 OCR 하지 않습니다. 마우스를 올리고 잠시 머물 때만 OCR 합니다.
 // - 글자 레이어는 <img>를 감싸지 않고 <html> 바로 아래 컨테이너(#__itx_root)에 둡니다.
 //   스크롤·리사이즈·이미지 크기 변화에 맞춰 위치를 다시 잡습니다.
+// - 보안: 인식한 글자는 닫힌(closed) shadow root 안에만 두어 페이지 스크립트가 읽을 수 없게 하고,
+//   페이지가 만든 가짜(isTrusted가 아닌) 마우스 이벤트로는 OCR이 시작되지 않게 합니다.
 // - PDF.js 텍스트 레이어처럼 글자 상자 높이로 font-size를 정하고 scaleX로 너비를 맞춥니다.
 // - 줄마다 끝에 <br>을 넣어 복사 결과가 줄 단위로 나뉘게 합니다.
 
@@ -20,7 +22,9 @@
 
   const site = location.hostname || location.protocol;
   let enabled = true;
-  let root = null;
+  let root = null; // 페이지 DOM에 붙는 호스트 요소(#__itx_root)
+  let shadow = null; // root의 closed shadow root — 페이지 스크립트는 접근할 수 없음
+  let container = null; // shadow 안에서 레이어들을 담는 요소
   const entries = new Map(); // 대상 요소 -> { el, layer, lines, frac, w, h }
   const inflight = new Set();
   let measureCtx = null;
@@ -47,17 +51,43 @@
   // ---------------------------------------------------------------------------
   // 레이어 컨테이너
 
+  // shadow 안 스타일(페이지 CSS는 shadow 안으로 들어오지 못하므로 여기서 모두 정함)
+  const SHADOW_CSS = `
+    :host { all: initial; }
+    *, :host { -webkit-user-select: text !important; user-select: text !important; }
+    .itx-layer { position: absolute; margin: 0; padding: 0; overflow: visible; pointer-events: none; }
+    .itx-line {
+      position: absolute; margin: 0; padding: 0; white-space: pre; color: transparent;
+      font-family: sans-serif; font-weight: normal; font-style: normal; letter-spacing: normal;
+      word-spacing: normal; text-transform: none; text-indent: 0; text-align: left; pointer-events: none;
+    }
+    .itx-word, .itx-gap {
+      display: inline-block; margin-top: 0; margin-bottom: 0; padding: 0; color: transparent;
+      transform-origin: 0 0; pointer-events: auto; cursor: text; vertical-align: top; white-space: pre;
+    }
+    /* 드래그 중에는 레이어 전체가 마우스를 받아, 글자 사이·줄 끝 너머로 끌어도 선택이 이어지게 합니다. */
+    .itx-layer.itx-dragging, .itx-layer.itx-dragging .itx-line { pointer-events: auto; cursor: text; }
+    ::selection { background: rgba(0, 110, 255, 0.35); color: transparent; }
+  `;
+
   function ensureRoot() {
     if (root && root.isConnected) return root;
-    root = document.createElement('div');
-    root.id = '__itx_root';
-    root.setAttribute('aria-hidden', 'false');
+    if (!root) {
+      root = document.createElement('div');
+      root.id = '__itx_root';
+      shadow = root.attachShadow({ mode: 'closed' });
+      const style = document.createElement('style');
+      style.textContent = SHADOW_CSS;
+      container = document.createElement('div');
+      shadow.append(style, container);
+    }
     document.documentElement.appendChild(root);
     return root;
   }
 
+  /** 이벤트 대상(shadow 밖에서는 root로 보임) 또는 shadow 안 노드인지. */
   function inRoot(node) {
-    return !!(root && node instanceof Node && root.contains(node));
+    return !!(root && node instanceof Node && (node === root || (container && container.contains(node))));
   }
 
   function removeEntry(el) {
@@ -191,6 +221,26 @@
     });
   }
 
+  /** 문서(열린·닫힌 shadow root 포함) 안의 모든 요소를 돕니다. */
+  function* allElements(scope) {
+    for (const el of scope.querySelectorAll('*')) {
+      yield el;
+      const sr = chrome.dom && chrome.dom.openOrClosedShadowRoot ? chrome.dom.openOrClosedShadowRoot(el) : el.shadowRoot;
+      if (sr && sr !== shadow) yield* allElements(sr);
+    }
+  }
+
+  /** 캡처 영역에 iframe 등 다른 문서를 그리는 요소가 겹치면 true(다른 출처의 화면을 읽지 않기 위해). */
+  function framesOverlap(rect) {
+    for (const el of allElements(document)) {
+      if (!/^(IFRAME|FRAME|EMBED|OBJECT|PORTAL|FENCEDFRAME)$/.test(el.tagName)) continue;
+      for (const r of el.getClientRects()) {
+        if (r.width && r.height && r.left < rect.left + rect.width && r.right > rect.left && r.top < rect.top + rect.height && r.bottom > rect.top) return true;
+      }
+    }
+    return false;
+  }
+
   async function recognizeByCapture(el) {
     if (window.top !== window) return { ok: false, error: '프레임 안의 요소는 화면 캡처를 쓸 수 없습니다', code: 'capture-unavailable' };
     const base = baseBox(el);
@@ -202,6 +252,9 @@
       return { ok: false, error: '요소가 화면에 보이지 않습니다', code: 'capture-unavailable' };
     }
     const rect = { left, top, width: right - left, height: bottom - top };
+    if (framesOverlap(rect)) {
+      return { ok: false, error: '다른 프레임이 겹친 영역은 캡처하지 않습니다', code: 'capture-unavailable' };
+    }
     const res = await send({ type: 'ocr-capture', rect, viewportWidth: window.innerWidth });
     if (!res.ok) return res;
     const frac = {
@@ -235,7 +288,7 @@
     try {
       const res = await recognize(el);
       if (!res.ok) {
-        if (res.code === 'host-missing' || res.code === 'host-forbidden') showInstallToast(res.os);
+        if (res.code === 'host-missing' || res.code === 'host-forbidden') showInstallToast(res.os, res.code);
         return;
       }
       if (!enabled || !el.isConnected) return;
@@ -370,11 +423,10 @@
     layer.className = 'itx-layer';
     const entry = { el, layer, lines: orderLines(result.lines || []), frac, w: 0, h: 0 };
     entries.set(el, entry);
-    ensureRoot().appendChild(layer);
+    ensureRoot();
+    container.appendChild(layer);
     resizeObserver.observe(el);
     place(entry, true);
-    layer.dataset.itxReady = '1';
-    el.dispatchEvent(new CustomEvent('itx-ready', { bubbles: false }));
   }
 
   // ---------------------------------------------------------------------------
@@ -425,6 +477,7 @@
 
   // 너무 자주 계산하지 않도록 줄이되, 마지막 위치는 반드시 처리합니다(마우스가 멈춘 곳이 기준).
   window.addEventListener('mousemove', (e) => {
+    if (!e.isTrusted) return; // 페이지가 만든 가짜 이벤트로는 OCR하지 않음
     pendingMove = { target: e.target, clientX: e.clientX, clientY: e.clientY };
     if (moveTimer) return;
     const wait = Math.max(0, MOVE_THROTTLE_MS - (Date.now() - lastMove));
@@ -451,10 +504,13 @@
   }
 
   function guard(e) {
+    if (!e.isTrusted) return;
     if (e.type === 'mouseup') endDrag();
     if (!inRoot(e.target)) return;
     if (e.type === 'mousedown' && e.button === 0) {
-      const layer = e.target.closest('.itx-layer');
+      // closed shadow 밖(window)에서는 대상이 root로 보이므로, 그 지점의 실제 요소를 shadow에서 찾습니다.
+      const hit = shadow.elementFromPoint(e.clientX, e.clientY);
+      const layer = hit && hit.closest('.itx-layer');
       if (layer) {
         dragging = layer;
         layer.classList.add('itx-dragging');
@@ -471,7 +527,9 @@
 
   // 페이지가 복사를 막아도 글자 레이어 선택은 복사되게 합니다.
   window.addEventListener('copy', (e) => {
-    const sel = window.getSelection();
+    if (!shadow) return;
+    // closed shadow 안의 선택은 ShadowRoot.getSelection()(Chromium)으로 읽습니다.
+    const sel = typeof shadow.getSelection === 'function' ? shadow.getSelection() : window.getSelection();
     if (!sel || !sel.rangeCount || !inRoot(sel.anchorNode) || !inRoot(sel.focusNode)) return;
     const text = sel.toString();
     if (!text || !e.clipboardData) return;
@@ -483,15 +541,18 @@
   // ---------------------------------------------------------------------------
   // native host 미설치 안내
 
-  function showInstallToast(os) {
+  function showInstallToast(os, code) {
     if (toastShown || window.top !== window) return;
     toastShown = true;
-    const how = os === 'win'
+    const how = code === 'host-forbidden'
+      ? '도우미가 이 확장의 ID를 허용하지 않습니다. 설정 화면에 나온 ID를 extension-id.txt에 추가하고 설치 스크립트를 다시 실행하세요.'
+      : os === 'win'
       ? '저장소를 내려받아 PowerShell에서 windows\\install.ps1 을 실행하세요.'
       : '저장소를 내려받아 터미널에서 ./install.sh 를 실행하세요.';
     const toast = document.createElement('div');
     toast.id = '__itx_toast';
-    toast.textContent = `Image Text: OCR 도우미(native host)가 설치되어 있지 않습니다.\n${how}\n(눌러서 설치 안내 열기)`;
+    const head = code === 'host-forbidden' ? 'OCR 도우미(native host)에 연결할 수 없습니다.' : 'OCR 도우미(native host)가 설치되어 있지 않습니다.';
+    toast.textContent = `Image Text: ${head}\n${how}\n(눌러서 설치 안내 열기)`;
     toast.addEventListener('click', () => {
       send({ type: 'open-options' });
       toast.remove();

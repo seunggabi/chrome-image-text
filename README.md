@@ -68,7 +68,17 @@ Chromium은 사용자 데이터 폴더 아래 `NativeMessagingHosts/`에서 host
 - **서비스 워커** (`extension/background.js`): 이미지를 `<all_urls>` 권한으로 직접 가져와(교차 출처 이미지도 가능)
   도우미에 보냅니다. `blob:` 이미지·canvas·CSS 배경처럼 가져올 수 없는 것은 `captureVisibleTab`으로 화면의 그 영역을
   잘라 보냅니다. 도우미와는 `connectNative` 포트 하나를 계속 유지하고, 끊기면 다시 연결합니다. 이미지 주소별
-  결과 캐시와 동시 실행 제한(2개)이 있습니다.
+  결과 캐시와 동시 실행 제한(2개)이 있습니다. 도우미에는 원본 형식과 상관없이 흰 배경에 합성한 불투명 PNG로 다시
+  인코딩해 보냅니다.
+- **보안**(악의적인 페이지를 전제로 함)
+  - 이미지는 쿠키·인증 정보 없이(`credentials: 'omit'`) `http(s)`·`data:` 주소만 가져오고, loopback·사설·link-local
+    주소(127.0.0.1, localhost, 10/8, 172.16/12, 192.168/16, 169.254/16, ::1, fc00::/7, fe80::/10 등)는 가져오지 않습니다.
+    로그인해야 보이는 이미지는 가져오기가 실패하므로 화면 캡처로 인식합니다.
+  - 화면 캡처는 최상위 프레임의 요청만 받고, 캡처 직전에 그 탭이 여전히 같은 창의 활성 탭이고 같은 출처인지
+    확인합니다. 캡처 영역에 iframe 등 다른 문서가 겹치면 캡처하지 않습니다.
+  - 인식한 글자는 닫힌(closed) shadow root 안에만 두어 페이지 스크립트가 DOM으로 읽을 수 없습니다.
+  - 페이지가 만든 가짜 마우스 이벤트(`isTrusted`가 false)로는 OCR이 시작되지 않습니다.
+  - 도우미는 PNG만, 한 변 8192px 이하만 받습니다(디코드 전에 확인).
 - **크기 제한**: [Chrome 문서](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)에 따르면
   도우미 → Chrome 메시지는 최대 1 MB, Chrome → 도우미 메시지는 최대 64 MiB입니다. 확장은 긴 변을 4096px 이하로,
   base64 길이를 48 MiB 이하로 줄여 보냅니다.
@@ -79,6 +89,7 @@ Chromium은 사용자 데이터 폴더 아래 `NativeMessagingHosts/`에서 host
 
 ```sh
 npm install
+npx playwright install chromium   # 처음 한 번
 npm test          # 종단 시험(실제 확장 + 실제 도우미, 실제 마우스 드래그·복사)
 npm run demo      # docs/demo.gif, docs/store/screenshot-*.png 다시 만들기 (ffmpeg 필요)
 npm run package   # 웹 스토어 업로드용 dist/image-text-<버전>.zip (manifest의 key 제거)
@@ -90,7 +101,9 @@ npm run icons     # extension/icons/*.png 다시 그리기
 서버 두 개로 교차 출처 페이지를 만들고, 한 줄 일부·여러 줄 드래그 결과를 `getSelection().toString()`과 클립보드
 양쪽에서 기대 문자열과 비교합니다. `<a>` 안 이미지, `user-select:none` 페이지, 축소·`object-fit`·스크롤,
 `blob:` 이미지(화면 캡처 경로), 도우미 미설치 안내도 시험합니다. `HEADED=1 npm test`로 창을 띄워 볼 수 있습니다
-(이때는 실제 클립보드를 덮어씁니다).
+(headless 실행 뒤 macOS 시스템 클립보드가 바뀌지 않은 것은 확인했고, 창을 띄운 실행에서는 바뀔 수 있습니다).
+시험은 `--host-resolver-rules`로 `*.site.test`를 127.0.0.1로 돌려 교차 출처 서버를 흉내 냅니다(확장은 loopback
+주소를 직접 가져오지 않으므로). 제품 코드에는 시험용 예외가 없습니다.
 
 웹 스토어 등록용 문구는 [docs/store-listing.md](docs/store-listing.md), 개인정보 처리방침은 [docs/privacy.md](docs/privacy.md).
 
@@ -106,6 +119,11 @@ npm run icons     # extension/icons/*.png 다시 그리기
 - 회전된 글자, 세로쓰기는 고려하지 않습니다(상자는 수평으로 둡니다).
 - iframe 안의 `blob:`·canvas·CSS 배경 이미지는 화면 캡처를 쓸 수 없어 인식하지 않습니다(일반 이미지 주소는 됩니다).
 - 화면 캡처 경로는 화면에 보이는 부분만 인식합니다.
+- 내부망 차단은 주소에 적힌 호스트 이름(IP 문자열·localhost)으로만 판단합니다. 공개 도메인이 사설 IP로 풀리는
+  경우(DNS rebinding)는 막지 못합니다(쿠키는 보내지 않음).
+- 사용자가 글자를 드래그해 선택하면, 그 선택된 글자는 페이지도 `window.getSelection()`으로 읽을 수 있습니다
+  (일반 텍스트 선택과 같음). 선택하지 않은 글자는 읽을 수 없습니다. 페이지는 글자 상자의 위치(어디에 글자가
+  있는지)는 마우스 판정으로 알 수 있습니다.
 
 ## 라이선스
 

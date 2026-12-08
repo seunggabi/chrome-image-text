@@ -1,10 +1,15 @@
 // 종단 시험: 실제 확장 + 실제 native host(Apple Vision)로, 교차 출처 이미지의 글자를
-// 실제 마우스 드래그로 선택하고 복사한 결과가 기대 문자열과 같은지 확인합니다.
+// 실제 마우스 드래그로 선택하고 Cmd+C로 복사한 결과(클립보드)가 기대 문자열과 같은지 확인합니다.
 //
-// 실행: npm test
+// 실행: npm test   (처음 한 번: npx playwright install chromium)
 // - Playwright의 Chrome for Testing을 launchPersistentContext + --load-extension 으로 띄웁니다.
-// - native host는 install.sh --dir 로 시험용 프로필의 NativeMessagingHosts/ 에만 등록합니다.
-// - 페이지(HTML)와 이미지(ko.png)는 포트가 다른 두 로컬 서버에서 내보냅니다(교차 출처, CORS 헤더 없음).
+// - native host는 install.sh --dir 로 시험용 프로필의 NativeMessagingHosts/ 에만 등록합니다
+//   (Chromium은 --user-data-dir 아래 NativeMessagingHosts/ 에서 host manifest를 찾음).
+// - 페이지는 page.site.test, 이미지는 img.site.test(포트도 다름)에서 내보냅니다 → 교차 출처, CORS 헤더 없음.
+//   확장은 loopback 주소(127.0.0.1, localhost)의 이미지를 가져오지 않으므로, 시험에서만
+//   --host-resolver-rules 로 *.site.test 를 127.0.0.1 로 돌립니다(제품 코드에는 시험용 예외가 없음).
+// - 글자 레이어는 closed shadow root 안에 있어 페이지(시험 코드 포함)에서 읽을 수 없습니다. 그래서 합격 판정은
+//   실제 Cmd+C 후의 클립보드 내용으로 합니다.
 
 import { chromium } from 'playwright';
 import { execFileSync } from 'node:child_process';
@@ -16,19 +21,21 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const EXT_DIR = path.join(ROOT, 'extension');
-const FIXTURE = path.join(ROOT, 'test', 'fixtures', 'ko.png');
 const EXT_ID = fs.readFileSync(path.join(ROOT, 'extension-id.txt'), 'utf8').split('\n').map((s) => s.trim()).find((s) => /^[a-p]{32}$/.test(s));
 const HEADED = process.env.HEADED === '1';
 
-// ko.png(900x320) 안 글자의 위치(이미지 픽셀). test/fixtures/mk.swift 로 그린 이미지이며,
-// 값은 글자가 그려진 실제 위치입니다(오버레이 DOM이 아니라 이미지 기준으로 드래그해야 정렬 오류를 잡을 수 있음).
+// ko.png(900x320, test/fixtures/mk.swift로 그림) 안 글자 위치(이미지 픽셀).
+// mk.swift는 44pt 시스템 글꼴로 x=40에서 각 줄을 그립니다. 줄의 세로 위치와 오른쪽 끝, "2026"의 오른쪽 끝은
+// host의 `--ocr` 결과를 한 번 확인해 적은 값입니다. 드래그는 오버레이 DOM이 아니라 이 이미지 좌표 기준으로 합니다.
 const GLYPHS = {
   line1: { left: 40, right: 650, midY: 66 }, // "이미지 안의 글자를 드래그해서 복사"
   line2: { left: 40, right: 642, midY: 156, end2026: 315 }, // "Live Text 2026 테스트 문장입니다"
+  live: { x: 70, y: 156 }, // "Live" 가운데
   blank: { x: 820, y: 300 }, // 글자가 없는 곳
 };
 const LINE1 = '이미지 안의 글자를 드래그해서 복사';
 const LINE2 = 'Live Text 2026 테스트 문장입니다';
+const TWO_LINES = `${LINE1}\n${LINE2}`;
 
 // ---------------------------------------------------------------------------
 // 서버
@@ -40,35 +47,62 @@ function listen(handler) {
   });
 }
 
-const png = fs.readFileSync(FIXTURE);
+const png = fs.readFileSync(path.join(ROOT, 'test', 'fixtures', 'ko.png'));
+const transparentPng = fs.readFileSync(path.join(ROOT, 'test', 'fixtures', 'ko-transparent.png'));
 const imageServer = await listen((req, res) => {
-  if (req.url.startsWith('/ko.png')) {
-    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' }); // Access-Control-Allow-Origin 없음
+  const p = req.url.split('?')[0];
+  // Access-Control-Allow-Origin 헤더 없음
+  if (p === '/ko.png') {
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' });
     res.end(png);
+  } else if (p === '/ko-transparent.png') {
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' });
+    res.end(transparentPng);
+  } else if (p === '/auth.png') {
+    // 쿠키가 있어야 보이는 이미지(확장은 쿠키 없이 가져오므로 화면 캡처로 처리되어야 함)
+    if (/(^|;\s*)auth=1/.test(req.headers.cookie || '')) {
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' });
+      res.end(png);
+    } else {
+      res.writeHead(401);
+      res.end();
+    }
   } else {
     res.writeHead(404);
     res.end();
   }
 });
-const IMG_ORIGIN = `http://localhost:${imageServer.address().port}`;
+const IMG_PORT = imageServer.address().port;
+const IMG_ORIGIN = `http://img.site.test:${IMG_PORT}`;
 
+const img = (src, attrs = 'width="900" height="320"') => `<img id="target" src="${src}" ${attrs}>`;
 const PAGES = {
-  plain: `<img id="target" src="${IMG_ORIGIN}/ko.png" width="900" height="320">`,
-  link: `<a href="/navigated"><img id="target" src="${IMG_ORIGIN}/ko.png" width="900" height="320"></a>`,
+  plain: img(`${IMG_ORIGIN}/ko.png`),
+  synthetic: img(`${IMG_ORIGIN}/ko.png?synthetic`),
+  link: `<a href="/navigated">${img(`${IMG_ORIGIN}/ko.png?link`)}</a>`,
   noselect: `<style>* { -webkit-user-select: none !important; user-select: none !important; }</style>
     <script>
       document.addEventListener('selectstart', (e) => e.preventDefault());
       document.addEventListener('copy', (e) => e.preventDefault());
-      document.addEventListener('contextmenu', (e) => e.preventDefault());
     </script>
     <p>이 페이지는 선택·복사를 막습니다.</p>
-    <img id="target" src="${IMG_ORIGIN}/ko.png" width="900" height="320">`,
+    ${img(`${IMG_ORIGIN}/ko.png?noselect`)}`,
   // 축소 + object-fit: contain + 위쪽 여백 → 스크롤 후 정렬 확인
   scroll: `<div style="height: 1400px; background: linear-gradient(#eee, #ccc)">위쪽 여백</div>
-    <img id="target" src="${IMG_ORIGIN}/ko.png" style="width: 700px; height: 400px; object-fit: contain; background: #f6f6f6; border: 6px solid #888; padding: 10px">
+    ${img(`${IMG_ORIGIN}/ko.png?scroll`, 'style="width: 700px; height: 400px; object-fit: contain; background: #f6f6f6; border: 6px solid #888; padding: 10px"')}
     <div style="height: 1400px"></div>`,
+  transparent: `<div style="background: #fff">${img(`${IMG_ORIGIN}/ko-transparent.png`)}</div>`,
+  auth: img(`${IMG_ORIGIN}/auth.png`),
   // blob: 주소 이미지 → 서비스 워커가 fetch할 수 없어 captureVisibleTab 으로 처리
   blob: `<img id="target" width="900" height="320">
+    <script>
+      fetch('/same-origin-ko.png').then((r) => r.blob()).then((b) => { document.getElementById('target').src = URL.createObjectURL(b); });
+    </script>`,
+  // blob: 이미지 위에 다른 문서(iframe)가 겹침 → 캡처하지 않아야 함
+  blobiframe: `<div style="position: relative">
+      <img id="target" width="900" height="320">
+      <iframe srcdoc="다른 문서" style="position: absolute; left: 600px; top: 200px; width: 200px; height: 80px; border: 0; background: transparent"></iframe>
+    </div>
     <script>
       fetch('/same-origin-ko.png').then((r) => r.blob()).then((b) => { document.getElementById('target').src = URL.createObjectURL(b); });
     </script>`,
@@ -90,7 +124,7 @@ const pageServer = await listen((req, res) => {
     res.end();
   }
 });
-const PAGE_ORIGIN = `http://localhost:${pageServer.address().port}`;
+const PAGE_ORIGIN = `http://page.site.test:${pageServer.address().port}`;
 
 // ---------------------------------------------------------------------------
 // 브라우저 + 확장 + host
@@ -103,13 +137,22 @@ execFileSync(path.join(ROOT, 'install.sh'), ['--dir', path.join(profile, 'Native
   stdio: ['ignore', 'ignore', 'inherit'],
 });
 
+const launchArgs = [
+  `--disable-extensions-except=${EXT_DIR}`,
+  `--load-extension=${EXT_DIR}`,
+  '--host-resolver-rules=MAP *.site.test 127.0.0.1',
+  // 클립보드 API는 보안 컨텍스트에서만 쓸 수 있으므로 시험용 http 출처를 보안 컨텍스트로 취급
+  `--unsafely-treat-insecure-origin-as-secure=${PAGE_ORIGIN}`,
+];
+
 const context = await chromium.launchPersistentContext(profile, {
   channel: 'chromium',
   headless: !HEADED,
   viewport: { width: 1100, height: 800 },
-  args: [`--disable-extensions-except=${EXT_DIR}`, `--load-extension=${EXT_DIR}`],
+  args: launchArgs,
 });
 await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: PAGE_ORIGIN });
+await context.addCookies([{ name: 'auth', value: '1', domain: 'img.site.test', path: '/' }]);
 
 const results = [];
 function record(name, pass, detail) {
@@ -121,7 +164,7 @@ async function finish() {
   await context.close().catch(() => {});
   imageServer.close();
   pageServer.close();
-  fs.rmSync(tmp, { recursive: true, force: true }); // 이번 실행에서 만든 임시 폴더
+  fs.rmSync(tmp, { recursive: true, force: true }); // 이번 실행에서 만든 임시 폴더(OS 임시 폴더 안)
   const failed = results.filter((r) => !r.pass).length;
   console.log(`\n${results.length - failed}/${results.length} 통과`);
   process.exit(failed ? 1 : 0);
@@ -129,12 +172,14 @@ async function finish() {
 
 let worker = context.serviceWorkers().find((w) => w.url().startsWith(`chrome-extension://${EXT_ID}/`));
 if (!worker) worker = await context.waitForEvent('serviceworker', { timeout: 15000 }).catch(() => null);
-record('확장 로드(고정 ID ' + EXT_ID + ')', !!worker && worker.url().startsWith(`chrome-extension://${EXT_ID}/`), worker ? worker.url() : '서비스 워커 없음');
+record(`확장 로드(고정 ID ${EXT_ID})`, !!worker && worker.url().startsWith(`chrome-extension://${EXT_ID}/`), worker ? worker.url() : '서비스 워커 없음');
 if (!worker) await finish();
 
 const status = await worker.evaluate(() => hostStatus());
 record('native host 연결(ping)', status.ok === true, JSON.stringify(status));
 if (!status.ok) await finish();
+
+const stats = () => worker.evaluate(() => ({ ...stats }));
 
 // ---------------------------------------------------------------------------
 // 도우미
@@ -142,16 +187,16 @@ if (!status.ok) await finish();
 /** 이미지 픽셀 좌표 → 뷰포트 좌표. object-fit(fill/contain)과 테두리·여백을 반영해 독립적으로 계산합니다. */
 async function imagePoint(page, ix, iy) {
   return page.evaluate(([ix, iy]) => {
-    const img = document.getElementById('target');
-    const r = img.getBoundingClientRect();
-    const cs = getComputedStyle(img);
+    const el = document.getElementById('target');
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
     const n = (v) => parseFloat(v) || 0;
     const cx = r.left + n(cs.borderLeftWidth) + n(cs.paddingLeft);
     const cy = r.top + n(cs.borderTopWidth) + n(cs.paddingTop);
     const cw = r.width - n(cs.borderLeftWidth) - n(cs.paddingLeft) - n(cs.borderRightWidth) - n(cs.paddingRight);
     const ch = r.height - n(cs.borderTopWidth) - n(cs.paddingTop) - n(cs.borderBottomWidth) - n(cs.paddingBottom);
-    const nw = img.naturalWidth;
-    const nh = img.naturalHeight;
+    const nw = el.naturalWidth;
+    const nh = el.naturalHeight;
     if (cs.objectFit === 'contain') {
       const s = Math.min(cw / nw, ch / nh);
       return { x: cx + (cw - nw * s) / 2 + ix * s, y: cy + (ch - nh * s) / 2 + iy * s };
@@ -160,26 +205,42 @@ async function imagePoint(page, ix, iy) {
   }, [ix, iy]);
 }
 
-async function openAndRecognize(name) {
+/** "Live" 글자 위의 맨 위 요소가 글자 레이어(호스트 #__itx_root)인지 — 레이어가 생겼는지 페이지에서 알 수 있는 유일한 신호. */
+async function layerAtGlyph(page) {
+  const p = await imagePoint(page, GLYPHS.live.x, GLYPHS.live.y);
+  return page.evaluate(([x, y]) => {
+    const el = document.elementFromPoint(x, y);
+    return !!el && el.id === '__itx_root';
+  }, [p.x, p.y]);
+}
+
+async function openPage(name) {
   const page = await context.newPage();
   await page.goto(`${PAGE_ORIGIN}/${name}`);
   await page.waitForFunction(() => {
-    const img = document.getElementById('target');
-    return img && img.complete && img.naturalWidth > 0;
+    const el = document.getElementById('target');
+    return el && el.complete && el.naturalWidth > 0;
   });
   if (name === 'scroll') {
     await page.evaluate(() => document.getElementById('target').scrollIntoView({ block: 'center' }));
   }
-  // 이미지 바깥에서 빠르게 움직여 들어와 글자 없는 곳에 멈춤 → (마지막 위치 기준으로) OCR 시작
-  const p = await imagePoint(page, GLYPHS.blank.x, GLYPHS.blank.y);
-  await page.mouse.move(p.x + 400, p.y + 300);
-  await page.mouse.move(p.x, p.y, { steps: 30 });
-  const started = Date.now();
-  await page.waitForSelector('#__itx_root .itx-layer[data-itx-ready] .itx-word', { state: 'attached', timeout: 120000 });
-  return { page, ms: Date.now() - started };
+  return page;
 }
 
-async function dragSelect(page, from, to) {
+/** 이미지 바깥에서 빠르게 움직여 들어와 글자 없는 곳에 멈춤 → OCR → 레이어가 생길 때까지 기다림. */
+async function hoverAndRecognize(page, timeout = 120000) {
+  const p = await imagePoint(page, GLYPHS.blank.x, GLYPHS.blank.y);
+  await page.mouse.move(p.x + 200, p.y + 300);
+  await page.mouse.move(p.x, p.y, { steps: 30 });
+  const started = Date.now();
+  while (Date.now() - started < timeout) {
+    if (await layerAtGlyph(page)) return Date.now() - started;
+    await page.waitForTimeout(100);
+  }
+  return -1;
+}
+
+async function dragCopy(page, from, to) {
   await page.evaluate(() => {
     window.getSelection().removeAllRanges();
     return navigator.clipboard.writeText('(비어 있음)');
@@ -191,15 +252,21 @@ async function dragSelect(page, from, to) {
   await page.mouse.move((a.x + b.x) / 2, (a.y + b.y) / 2, { steps: 8 });
   await page.mouse.move(b.x, b.y, { steps: 8 });
   await page.mouse.up();
-  const selection = await page.evaluate(() => window.getSelection().toString());
+  const pageSelection = await page.evaluate(() => window.getSelection().toString());
   await page.keyboard.press('ControlOrMeta+c');
   const clipboard = await page.evaluate(() => navigator.clipboard.readText());
-  return { selection, clipboard };
+  return { clipboard, pageSelection };
 }
 
 function checkCopy(name, got, expected) {
-  const pass = got.selection === expected && got.clipboard === expected;
-  record(name, pass, `기대 ${JSON.stringify(expected)} | 선택 ${JSON.stringify(got.selection)} | 클립보드 ${JSON.stringify(got.clipboard)}`);
+  record(name, got.clipboard === expected,
+    `기대 ${JSON.stringify(expected)} | 클립보드 ${JSON.stringify(got.clipboard)} | (참고) 페이지 getSelection ${JSON.stringify(got.pageSelection)}`);
+}
+
+async function recognized(page, name) {
+  const ms = await hoverAndRecognize(page);
+  record(`${name}: 마우스를 올리면 OCR → 글자 레이어 생성${ms >= 0 ? ` (${ms}ms)` : ''}`, ms >= 0);
+  return ms >= 0;
 }
 
 const PARTIAL = [[GLYPHS.line2.left + 1, GLYPHS.line2.midY], [GLYPHS.line2.end2026 - 2, GLYPHS.line2.midY]];
@@ -210,45 +277,157 @@ const MULTI = [[GLYPHS.line1.left + 1, GLYPHS.line1.midY], [GLYPHS.line2.right +
 
 try {
   {
-    const { page, ms } = await openAndRecognize('plain');
-    record(`교차 출처 이미지 OCR → 글자 레이어 생성 (${ms}ms)`, true);
-    checkCopy('plain: 한 줄 일부 드래그', await dragSelect(page, ...PARTIAL), 'Live Text 2026');
-    checkCopy('plain: 여러 줄 드래그', await dragSelect(page, ...MULTI), `${LINE1}\n${LINE2}`);
-    const cursor = await page.evaluate(() => getComputedStyle(document.querySelector('#__itx_root .itx-word')).cursor);
-    record('글자 위 커서가 I-beam(text)', cursor === 'text', cursor);
-    const highlight = await page.evaluate(() => getComputedStyle(document.querySelector('#__itx_root .itx-word'), '::selection').backgroundColor);
-    record('선택 하이라이트 색이 보임', !/rgba\(0, 0, 0, 0\)|transparent/.test(highlight), highlight);
+    const before = await stats();
+    const page = await openPage('plain');
+    if (await recognized(page, 'plain(교차 출처)')) {
+      const after = await stats();
+      record('plain: 서비스 워커 fetch 경로로 인식(캡처 아님)', after.url === before.url + 1 && after.capture === before.capture, JSON.stringify({ before, after }));
+      checkCopy('plain: 한 줄 일부 드래그 → Cmd+C', await dragCopy(page, ...PARTIAL), 'Live Text 2026');
+      checkCopy('plain: 여러 줄 드래그 → Cmd+C', await dragCopy(page, ...MULTI), TWO_LINES);
+      const live = await imagePoint(page, GLYPHS.live.x, GLYPHS.live.y);
+      await page.mouse.move(live.x, live.y);
+      // 글자 span은 closed shadow 안에 있어 페이지에서는 볼 수 없으므로, DevTools 프로토콜로 그 지점의 실제 요소를 확인합니다.
+      const cdp = await context.newCDPSession(page);
+      await cdp.send('DOM.getDocument', { depth: -1, pierce: true });
+      await cdp.send('CSS.enable');
+      const hit = await cdp.send('DOM.getNodeForLocation', { x: Math.round(live.x), y: Math.round(live.y), includeUserAgentShadowDOM: true });
+      const { computedStyle } = await cdp.send('CSS.getComputedStyleForNode', { nodeId: hit.nodeId });
+      const { node } = await cdp.send('DOM.describeNode', { nodeId: hit.nodeId });
+      const cursor = (computedStyle.find((p) => p.name === 'cursor') || {}).value;
+      record('글자 위 커서가 I-beam(text)', cursor === 'text', `${node.localName}.${(node.attributes || []).join(' ')} cursor=${cursor}`);
+      await cdp.detach();
+      // (b) 페이지 스크립트가 오버레이 글자를 읽을 수 없음
+      const leak = await page.evaluate(() => {
+        const root = document.getElementById('__itx_root');
+        return {
+          shadowRoot: root ? (root.shadowRoot === null ? 'null' : 'open') : 'no-root',
+          inTextContent: document.documentElement.textContent.includes('드래그해서'),
+          inInnerText: document.documentElement.innerText.includes('드래그해서'),
+          spans: document.querySelectorAll('.itx-word, .itx-line').length,
+        };
+      });
+      record('페이지 스크립트가 글자 레이어 내용을 읽을 수 없음(closed shadow)',
+        leak.shadowRoot === 'null' && !leak.inTextContent && !leak.inInnerText && leak.spans === 0, JSON.stringify(leak));
+    }
     await page.close();
   }
   {
-    const { page } = await openAndRecognize('link');
-    const before = page.url();
-    checkCopy('<a> 안 이미지: 여러 줄 드래그', await dragSelect(page, ...MULTI), `${LINE1}\n${LINE2}`);
-    record('<a> 안 이미지: 글자 드래그로 링크 이동 안 함', page.url() === before, page.url());
-    const blank = await imagePoint(page, GLYPHS.blank.x, GLYPHS.blank.y);
-    await Promise.all([page.waitForURL('**/navigated', { timeout: 5000 }).catch(() => {}), page.mouse.click(blank.x, blank.y)]);
-    record('<a> 안 이미지: 글자 없는 곳 클릭은 링크 이동', page.url().endsWith('/navigated'), page.url());
+    // (a) 페이지가 만든 가짜 마우스 이벤트로는 OCR이 일어나지 않음
+    const before = await stats();
+    const page = await openPage('synthetic');
+    const p = await imagePoint(page, GLYPHS.blank.x, GLYPHS.blank.y);
+    await page.evaluate(async ([x, y]) => {
+      const target = document.getElementById('target');
+      for (let i = 0; i < 20; i++) {
+        for (const t of [target, document, window]) {
+          t.dispatchEvent(new MouseEvent('mousemove', { clientX: x + i, clientY: y, bubbles: true }));
+          t.dispatchEvent(new MouseEvent('mouseover', { clientX: x + i, clientY: y, bubbles: true }));
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }, [p.x, p.y]);
+    await page.waitForTimeout(2500);
+    const after = await stats();
+    const layer = await layerAtGlyph(page);
+    record('합성(isTrusted=false) 마우스 이벤트로는 OCR 안 함', !layer && after.url === before.url && after.capture === before.capture, JSON.stringify({ layer, before, after }));
     await page.close();
   }
   {
-    const { page } = await openAndRecognize('noselect');
-    checkCopy('user-select:none + 선택/복사 차단 페이지: 한 줄 일부', await dragSelect(page, ...PARTIAL), 'Live Text 2026');
-    checkCopy('user-select:none + 선택/복사 차단 페이지: 여러 줄', await dragSelect(page, ...MULTI), `${LINE1}\n${LINE2}`);
+    const page = await openPage('link');
+    if (await recognized(page, '<a> 안 이미지')) {
+      const before = page.url();
+      checkCopy('<a> 안 이미지: 여러 줄 드래그 → Cmd+C', await dragCopy(page, ...MULTI), TWO_LINES);
+      record('<a> 안 이미지: 글자 드래그로 링크 이동 안 함', page.url() === before, page.url());
+      const blank = await imagePoint(page, GLYPHS.blank.x, GLYPHS.blank.y);
+      await Promise.all([page.waitForURL('**/navigated', { timeout: 5000 }).catch(() => {}), page.mouse.click(blank.x, blank.y)]);
+      record('<a> 안 이미지: 글자 없는 곳 클릭은 링크 이동', page.url().endsWith('/navigated'), page.url());
+    }
     await page.close();
   }
   {
-    const { page } = await openAndRecognize('scroll');
-    await page.mouse.wheel(0, 180);
-    await page.waitForTimeout(400);
-    const y = await page.evaluate(() => window.scrollY);
-    checkCopy(`축소·object-fit:contain + 스크롤(${y}px) 후: 한 줄 일부`, await dragSelect(page, ...PARTIAL), 'Live Text 2026');
-    checkCopy('축소·object-fit:contain + 스크롤 후: 여러 줄', await dragSelect(page, ...MULTI), `${LINE1}\n${LINE2}`);
+    const page = await openPage('noselect');
+    if (await recognized(page, 'user-select:none + 선택/복사 차단 페이지')) {
+      checkCopy('user-select:none + 선택/복사 차단 페이지: 한 줄 일부', await dragCopy(page, ...PARTIAL), 'Live Text 2026');
+      checkCopy('user-select:none + 선택/복사 차단 페이지: 여러 줄', await dragCopy(page, ...MULTI), TWO_LINES);
+    }
     await page.close();
   }
   {
-    const { page } = await openAndRecognize('blob');
-    checkCopy('blob: 이미지(captureVisibleTab 경로): 여러 줄', await dragSelect(page, ...MULTI), `${LINE1}\n${LINE2}`);
+    const page = await openPage('scroll');
+    if (await recognized(page, '축소·object-fit:contain')) {
+      await page.mouse.wheel(0, 180);
+      await page.waitForTimeout(400);
+      const y = await page.evaluate(() => window.scrollY);
+      checkCopy(`축소·object-fit:contain + 스크롤(${y}px) 후: 한 줄 일부`, await dragCopy(page, ...PARTIAL), 'Live Text 2026');
+      checkCopy('축소·object-fit:contain + 스크롤 후: 여러 줄', await dragCopy(page, ...MULTI), TWO_LINES);
+    }
     await page.close();
+  }
+  {
+    // 투명 PNG: host로 가는 PNG가 불투명(알파 없음)인지 + 실제 복사
+    const header = await worker.evaluate(async (src) => {
+      const blob = await (await fetch(src)).blob();
+      const b64 = await prepareImage(blob);
+      const bytes = Uint8Array.from(atob(b64.slice(0, 64)), (c) => c.charCodeAt(0));
+      return { signature: Array.from(bytes.slice(1, 4)).map((c) => String.fromCharCode(c)).join(''), colorType: bytes[25] };
+    }, `${IMG_ORIGIN}/ko-transparent.png`);
+    record('투명 PNG → host에는 알파 없는 PNG(색 형식 2=RGB)로 보냄', header.signature === 'PNG' && header.colorType === 2, JSON.stringify(header));
+    const page = await openPage('transparent');
+    if (await recognized(page, '투명 배경 PNG')) {
+      checkCopy('투명 배경 PNG: 여러 줄 드래그 → Cmd+C', await dragCopy(page, ...MULTI), TWO_LINES);
+    }
+    await page.close();
+  }
+  {
+    // 쿠키가 있어야 보이는 이미지: 확장은 쿠키 없이 가져오므로 실패 → 화면 캡처로 대체
+    const before = await stats();
+    const page = await openPage('auth');
+    if (await recognized(page, '인증(쿠키) 필요한 이미지')) {
+      const after = await stats();
+      record('인증 이미지: 쿠키 없는 fetch 실패 → 화면 캡처 경로로 인식', after.capture === before.capture + 1 && after.url === before.url, JSON.stringify({ before, after }));
+      checkCopy('인증 이미지: 여러 줄 드래그 → Cmd+C', await dragCopy(page, ...MULTI), TWO_LINES);
+    }
+    await page.close();
+  }
+  {
+    const before = await stats();
+    const page = await openPage('blob');
+    if (await recognized(page, 'blob: 이미지')) {
+      const after = await stats();
+      record('blob: 이미지: 화면 캡처(captureVisibleTab) 경로로 인식', after.capture === before.capture + 1, JSON.stringify({ before, after }));
+      checkCopy('blob: 이미지: 여러 줄 드래그 → Cmd+C', await dragCopy(page, ...MULTI), TWO_LINES);
+    }
+    await page.close();
+  }
+  {
+    const before = await stats();
+    const page = await openPage('blobiframe');
+    const ms = await hoverAndRecognize(page, 4000);
+    const after = await stats();
+    record('iframe이 겹친 영역은 화면 캡처하지 않음', ms < 0 && after.capture === before.capture, JSON.stringify({ layer: ms >= 0, before, after }));
+    await page.close();
+  }
+  {
+    // (c) loopback·사설·link-local 주소와 http(s)·data 외 주소는 서비스 워커가 가져오지 않음
+    const urls = [
+      `http://127.0.0.1:${IMG_PORT}/ko.png`,
+      `http://localhost:${IMG_PORT}/ko.png`,
+      `http://[::1]:${IMG_PORT}/ko.png`,
+      'http://10.0.0.1/a.png',
+      'http://172.16.5.4/a.png',
+      'http://192.168.0.1/a.png',
+      'http://169.254.169.254/latest/meta-data',
+      'http://[fe80::1]/a.png',
+      'http://[::ffff:127.0.0.1]/a.png',
+      'file:///etc/hosts',
+      'chrome://settings',
+    ];
+    const codes = await worker.evaluate(async (list) => {
+      const out = {};
+      for (const u of list) out[u] = await ocrUrl(u).then(() => 'fetched', (e) => e.code);
+      return out;
+    }, urls);
+    record('내부망·비 http(s) 주소는 fetch 차단(→ 캡처 경로로 넘김)', Object.values(codes).every((c) => c === 'need-capture'), JSON.stringify(codes));
   }
   await missingHostCase();
 } catch (e) {
@@ -264,7 +443,7 @@ async function missingHostCase() {
     channel: 'chromium',
     headless: !HEADED,
     viewport: { width: 1100, height: 800 },
-    args: [`--disable-extensions-except=${EXT_DIR}`, `--load-extension=${EXT_DIR}`],
+    args: launchArgs,
   });
   try {
     const sw = ctx.serviceWorkers()[0] || (await ctx.waitForEvent('serviceworker', { timeout: 15000 }));

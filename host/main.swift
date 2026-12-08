@@ -1,4 +1,4 @@
-// 이미지 글자 선택 확장의 macOS native messaging host.
+// Image Text 확장의 macOS native messaging host.
 // Chrome과 stdin/stdout으로 통신합니다(4바이트 길이 + UTF-8 JSON). 규약은 PROTOCOL.md 참고.
 // Vision 모델을 처음 불러오는 데 시간이 오래 걸리므로, 이 프로세스는 stdin이 닫힐 때까지 살아 있으면서
 // 여러 요청을 차례로 처리합니다. stdout에는 프레임된 메시지만 씁니다(로그는 stderr).
@@ -67,9 +67,27 @@ func makeRequest() -> VNRecognizeTextRequest {
     return req
 }
 
-func recognize(imageData: Data) throws -> [String: Any] {
-    guard let source = CGImageSourceCreateWithData(imageData as CFData, nil),
-          let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+/// 한 변의 최대 픽셀 수. 확장은 4096px 이하로 줄여 보내며, 그보다 큰 입력은 거부합니다.
+let maxPixelEdge = 8192
+
+func recognize(imageData: Data, pngOnly: Bool = true) throws -> [String: Any] {
+    guard let source = CGImageSourceCreateWithData(imageData as CFData, nil) else {
+        throw HostError(message: "이미지를 디코딩하지 못했습니다")
+    }
+    // 확장은 브라우저가 디코드한 픽셀을 PNG로 다시 인코딩해서 보냅니다. 공격 표면을 줄이기 위해 PNG만 받습니다.
+    if pngOnly && (CGImageSourceGetType(source) as String?) != "public.png" {
+        throw HostError(message: "PNG 이미지만 받습니다")
+    }
+    // 디코드하기 전에 크기를 확인합니다(압축 폭탄 방지).
+    guard let header = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+          let pw = header[kCGImagePropertyPixelWidth] as? Int, let ph = header[kCGImagePropertyPixelHeight] as? Int,
+          pw > 0, ph > 0 else {
+        throw HostError(message: "이미지 크기를 읽지 못했습니다")
+    }
+    if pw > maxPixelEdge || ph > maxPixelEdge {
+        throw HostError(message: "이미지가 너무 큽니다(한 변 최대 \(maxPixelEdge)px)")
+    }
+    guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
         throw HostError(message: "이미지를 디코딩하지 못했습니다")
     }
     // 브라우저는 EXIF 방향을 적용해 그리므로 Vision에도 같은 방향을 알려 줍니다.
@@ -144,7 +162,7 @@ func handle(_ payload: Data) {
     }
     let id = object["id"] ?? NSNull()
     if object["ping"] as? Bool == true {
-        send(["id": id, "pong": true, "version": hostVersion, "platform": "mac"])
+        send(["id": id, "pong": true, "version": hostVersion, "platform": "mac", "ocrLanguage": makeRequest().recognitionLanguages.joined(separator: ",")])
         return
     }
     guard let base64 = object["image"] as? String,
@@ -171,7 +189,7 @@ let args = CommandLine.arguments
 if args.count >= 3 && args[1] == "--ocr" {
     do {
         let data = try Data(contentsOf: URL(fileURLWithPath: args[2]))
-        let result = try recognize(imageData: data)
+        let result = try recognize(imageData: data, pngOnly: false)
         let json = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
         print(String(data: json, encoding: .utf8)!)
         exit(0)

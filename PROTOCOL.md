@@ -18,8 +18,12 @@
 ### OCR
 
 ```json
-{ "id": 1, "image": "<base64 인코딩된 이미지 파일 바이트(PNG/JPEG/GIF/WebP 등)>" }
+{ "id": 1, "image": "<base64 인코딩된 PNG 파일 바이트>" }
 ```
+
+- **불투명 PNG만 받습니다.** 확장은 이미지를 흰 배경 위에 합성해 알파를 없앤 불투명 PNG(알파 채널 없음)로 보냅니다(일부 OCR 엔진은 투명 부분을 검게 처리해 검은 글자를 못 읽기 때문). host는 알파가 남아 있어도 흰 배경으로 간주해 처리해도 됩니다.
+- **PNG만 허용합니다.** 확장은 원본 형식과 상관없이 브라우저가 디코드한 픽셀을 항상 PNG로 다시 인코딩해 보냅니다. host는 공격자가 만든 원본 바이트를 직접 디코드하지 않도록, 파일 형식이 PNG가 아니면(macOS: `CGImageSourceGetType` ≠ `public.png`) `{id, error}`로 거부해야 합니다. **Windows host도 같은 규칙을 따라야 합니다.**
+- **크기 상한:** 디코드하기 전에 헤더의 픽셀 크기를 확인해 한 변이 8192px를 넘으면 거부합니다. 확장은 긴 변을 4096px 이하로 줄여 보냅니다.
 
 ### 연결 확인(ping)
 
@@ -57,10 +61,10 @@
 ### ping 응답
 
 ```json
-{ "id": 2, "pong": true, "version": "1.0.0", "platform": "mac" }
+{ "id": 2, "pong": true, "version": "1.0.0", "platform": "mac", "ocrLanguage": "ko-KR,en-US" }
 ```
 
-`platform`은 `"mac"` 또는 `"windows"`.
+`platform`은 `"mac"` 또는 `"windows"`. `ocrLanguage`는 **선택 필드**로, host가 실제로 쓰는 인식 언어(쉼표로 구분)입니다. 확장은 이 필드가 없어도 동작합니다.
 
 ### 오류
 

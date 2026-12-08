@@ -7,3 +7,4 @@ test/.tmp/
 # 도구 상태 폴더
 .claude/
 .omc/
+.impeccable/

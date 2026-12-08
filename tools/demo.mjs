@@ -15,9 +15,15 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const EXT_DIR = path.join(ROOT, 'extension');
 const DOCS = path.join(ROOT, 'docs');
-const png = fs.readFileSync(path.join(ROOT, 'test', 'fixtures', 'ko.png'));
 const W = 1280;
 const H = 800;
+
+// 데모용 이미지를 직접 그립니다(시험용 ko.png와 같은 방식, 문구만 다름).
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'itx-demo-'));
+const demoPng = path.join(tmp, 'demo.png');
+execFileSync('swift', [path.join(ROOT, 'test', 'fixtures', 'mk.swift'), demoPng,
+  '이미지 안의 글자를 드래그해서 복사', 'Image Text 2026 데모 문장입니다', '가격: 12,900원 (부가세 포함)'], { stdio: 'ignore' });
+const png = fs.readFileSync(demoPng);
 
 function listen(handler) {
   return new Promise((resolve) => {
@@ -30,7 +36,8 @@ const imageServer = await listen((req, res) => {
   res.writeHead(200, { 'Content-Type': 'image/png' });
   res.end(png);
 });
-const IMG = `http://localhost:${imageServer.address().port}/ko.png`;
+// 확장은 loopback 주소의 이미지를 가져오지 않으므로 --host-resolver-rules 로 *.site.test 를 127.0.0.1 로 돌립니다.
+const IMG = `http://img.site.test:${imageServer.address().port}/demo.png`;
 
 const CURSOR_SCRIPT = `
   const c = document.createElement('div');
@@ -64,9 +71,8 @@ const pageServer = await listen((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   res.end(HTML);
 });
-const PAGE = `http://localhost:${pageServer.address().port}/`;
+const PAGE = `http://page.site.test:${pageServer.address().port}/`;
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'itx-demo-'));
 const profile = path.join(tmp, 'profile');
 const videoDir = path.join(tmp, 'video');
 fs.mkdirSync(profile);
@@ -80,7 +86,12 @@ const context = await chromium.launchPersistentContext(profile, {
   headless: true,
   viewport: { width: W, height: H },
   recordVideo: { dir: videoDir, size: { width: W, height: H } },
-  args: [`--disable-extensions-except=${EXT_DIR}`, `--load-extension=${EXT_DIR}`],
+  args: [
+    `--disable-extensions-except=${EXT_DIR}`,
+    `--load-extension=${EXT_DIR}`,
+    '--host-resolver-rules=MAP *.site.test 127.0.0.1',
+    `--unsafely-treat-insecure-origin-as-secure=${PAGE.slice(0, -1)}`,
+  ],
 });
 await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: PAGE.slice(0, -1) });
 
@@ -110,12 +121,17 @@ await page.mouse.move(1100, 700);
 await page.waitForTimeout(700);
 const hover = await imagePoint(780, 290);
 await page.mouse.move(hover.x, hover.y, { steps: 25 });
-await page.waitForSelector('#__itx_root .itx-layer[data-itx-ready] .itx-word', { state: 'attached', timeout: 60000 });
+// 글자 레이어는 closed shadow 안에 있으므로, 글자 위치의 맨 위 요소가 레이어 호스트가 될 때까지 기다립니다.
+const glyph = await imagePoint(60, 66);
+await page.waitForFunction(([x, y]) => {
+  const el = document.elementFromPoint(x, y);
+  return el && el.id === '__itx_root';
+}, [glyph.x, glyph.y], { timeout: 60000 });
 await page.waitForTimeout(500);
 
 // 2) 두 줄 드래그
 const a = await imagePoint(41, 66);
-const b = await imagePoint(682, 156);
+const b = await imagePoint(700, 156);
 await page.mouse.move(a.x, a.y, { steps: 25 });
 await page.waitForTimeout(400);
 await page.mouse.down();
