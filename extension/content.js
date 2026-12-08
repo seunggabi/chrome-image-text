@@ -444,12 +444,11 @@
     entry.readyTimer = setTimeout(() => {
       if (!entry.ready) failLayer(entry);
     }, LAYER_READY_TIMEOUT_MS);
-    // 글자층 프레임은 보통 바로 인사합니다. 인사가 없으면(sandbox로 스크립트가 막힌 경우 등) 상자 방식으로 바꿉니다.
+    // 글자층 프레임은 보통 바로 인사합니다. 출처가 있는 문서에서 인사가 없으면 상자 방식으로 낮추지 않고 닫습니다.
+    // (페이지가 프레임을 방해해 상자 방식을 강제하지 못하게 함. 상자 방식은 출처가 opaque인 문서에서만 씁니다.)
     entry.helloTimer = setTimeout(() => {
-      if (entries.get(el) !== entry || !entry.token) return;
-      const token = entry.token;
-      removeEntry(el);
-      addBoxEntry(el, { ...result, token }, frac);
+      if (entries.get(el) !== entry || entry.helloSeen) return;
+      failLayer(entry, 'Image Text: 이 페이지의 보안 설정 때문에 글자층을 띄울 수 없습니다.');
     }, LAYER_HELLO_TIMEOUT_MS);
   }
 
