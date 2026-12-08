@@ -1,5 +1,7 @@
 // 글자층(확장 출처 프레임). 콘텐츠 스크립트가 이미지 위에 이 프레임을 겹쳐 놓습니다.
-// - 글자는 서비스 워커에서 일회용 토큰으로 한 번만 받아 옵니다. 부모(페이지)가 보내는 postMessage는 받지 않습니다.
+// - 글자는 서비스 워커에서 한 번만 받아 옵니다. 이 프레임이 서비스 워커에 임의의 nonce로 인사(layer-hello)하고 같은 nonce를
+//   부모에게 알리면, 이 프레임을 만든 콘텐츠 스크립트가 그 nonce와 자기 토큰을 서비스 워커에 넘겨 묶습니다. 서비스 워커는
+//   인사를 보낸 바로 이 프레임에만 글자로 답합니다. 주소에는 비밀이 없고, 부모(페이지)가 보내는 postMessage는 받지 않습니다.
 // - 페이지는 다른 출처인 이 문서의 글자·선택을 읽을 수 없습니다. 복사(Cmd+C)도 이 문서 안에서 일어납니다.
 // - 부모에게는 비밀이 아닌 신호만 보냅니다: 준비됨(itx-layer-ready), 이 프레임 위의 마우스 위치(itx-move), 실패(itx-layer-error).
 //   글자 위인지는 부모(콘텐츠 스크립트)가 줄 상자 위치로 판단해 이 프레임이 마우스를 받을지 정합니다.
@@ -8,7 +10,6 @@
 
 (() => {
   const FONT_RATIO = 0.85; // 줄 높이 대비 글자 크기
-  const token = new URLSearchParams(location.search).get('t');
   let lines = null;
   let dragging = false;
   let measureCtx = null;
@@ -110,11 +111,8 @@
   // 이미지처럼 끌어 옮겨지지 않게
   document.addEventListener('dragstart', (e) => e.preventDefault(), true);
 
-  if (!token) {
-    tell('itx-layer-error');
-    return;
-  }
-  chrome.runtime.sendMessage({ type: 'layer-data', token }, (res) => {
+  const nonce = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
+  chrome.runtime.sendMessage({ type: 'layer-hello', nonce }, (res) => {
     if (chrome.runtime.lastError || !res || !res.ok || !Array.isArray(res.lines)) {
       tell('itx-layer-error');
       return;
@@ -126,4 +124,5 @@
     });
     tell('itx-layer-ready');
   });
+  tell('itx-hello', { nonce });
 })();

@@ -3,8 +3,12 @@
 // - 페이지 로드 때 모든 이미지를 OCR 하지 않습니다. 사용자가 실제로 마우스를 올리고 잠시 머물 때만 합니다.
 //   페이지가 만든 가짜(isTrusted가 아닌) 마우스 이벤트로는 시작하지 않습니다.
 // - 보안: 인식한 글자는 이 스크립트에도, 페이지 문서에도 들어오지 않습니다. 이 스크립트는 줄 상자 위치와
-//   일회용 토큰만 받고, 글자는 토큰을 가진 글자층 프레임이 서비스 워커에서 직접 받아 그립니다.
-//   글자층은 다른 출처의 문서라 페이지 스크립트가 글자·선택을 읽을 수 없습니다.
+//   일회용 토큰만 받아 메모리에만 둡니다(프레임 주소·DOM에 넣지 않음). 빈 글자층 프레임이 서비스 워커에 nonce로
+//   인사하고 그 nonce를 알려 오면(e.source가 우리 프레임인지 확인), 이 스크립트가 nonce와 토큰을 서비스 워커에 넘기고,
+//   서비스 워커는 인사를 보낸 그 프레임에만 글자를 줍니다. 글자층은 다른 출처의 문서라 페이지 스크립트가 글자·선택을
+//   읽을 수 없습니다. 페이지는 글자층의 생성·실패 여부, 줄 상자 위치, nonce는 알 수 있습니다.
+// - 화면 캡처 검사(겹친 프레임, 검사 구간의 DOM 변화)는 예외가 나면 "바뀜/겹침"으로 처리합니다. MutationObserver는
+//   shadow root 안의 변화를 보지 못하므로 재검사 때 shadow root까지 전수 조사로 보완합니다.
 // - 글자층은 평소 마우스를 받지 않고(pointer-events: none), 마우스가 줄 상자 위에 올 때만 받습니다.
 //   그래서 글자가 없는 곳의 클릭·우클릭은 원래대로 이미지·링크에 갑니다.
 // - 글자층은 <img>를 감싸지 않고 <html> 바로 아래 컨테이너(#__itx_root)에 두며, 스크롤·리사이즈·이미지 크기 변화와
@@ -228,7 +232,9 @@
   function* allElements(scope) {
     for (const el of scope.querySelectorAll('*')) {
       yield el;
-      const sr = chrome.dom && chrome.dom.openOrClosedShadowRoot ? chrome.dom.openOrClosedShadowRoot(el) : el.shadowRoot;
+      // chrome.dom.openOrClosedShadowRoot는 HTMLElement만 받습니다(SVG·MathML 요소는 TypeError).
+      const sr = el instanceof HTMLElement && chrome.dom && chrome.dom.openOrClosedShadowRoot
+        ? chrome.dom.openOrClosedShadowRoot(el) : el.shadowRoot;
       if (sr) yield* allElements(sr);
     }
   }
@@ -239,23 +245,42 @@
     return r.width && r.height && r.left < rect.left + rect.width && r.right > rect.left && r.top < rect.top + rect.height && r.bottom > rect.top;
   }
 
-  /** 캡처 영역에 iframe 등 다른 문서를 그리는 요소가 겹치면 true. 우리 글자층 프레임도 예외 없이 셉니다. */
+  /**
+   * 캡처 영역에 iframe 등 다른 문서를 그리는 요소가 겹치면 true. 우리 글자층 프레임도 예외 없이 셉니다.
+   * 조사 중 예외가 나면 겹친 것으로 봅니다(fail closed).
+   */
   function framesOverlap(rect) {
-    for (const el of allElements(document)) {
-      if (!FRAME_TAGS.test(el.tagName)) continue;
-      for (const r of el.getClientRects()) {
-        if (rectsOverlap(r, rect)) return true;
+    try {
+      for (const el of allElements(document)) {
+        if (!FRAME_TAGS.test(el.tagName)) continue;
+        for (const r of el.getClientRects()) {
+          if (rectsOverlap(r, rect)) return true;
+        }
       }
+      return false;
+    } catch (e) {
+      return true;
     }
-    return false;
   }
 
   /** 추가된 노드가 프레임 계열 요소이거나 그런 요소를 담고 있는지. */
   function hasFrame(node) {
-    if (!(node instanceof Element)) return false;
-    if (FRAME_TAGS.test(node.tagName)) return true;
-    for (const el of allElements(node)) if (FRAME_TAGS.test(el.tagName)) return true;
-    return false;
+    try {
+      if (!(node instanceof Element)) return false;
+      if (FRAME_TAGS.test(node.tagName)) return true;
+      for (const el of allElements(node)) if (FRAME_TAGS.test(el.tagName)) return true;
+      return false;
+    } catch (e) {
+      return true; // 알 수 없으면 바뀐 것으로
+    }
+  }
+
+  function framesChanged(records) {
+    try {
+      return records.some((m) => (m.type === 'attributes' ? FRAME_TAGS.test(m.target.tagName) : [...m.addedNodes].some(hasFrame)));
+    } catch (e) {
+      return true;
+    }
   }
 
   function sameBox(a, b) {
@@ -283,12 +308,7 @@
     // 첫 검사부터 재검사까지 문서 변화를 계속 감시합니다. 그 사이 프레임 계열 요소가 추가·변경되었으면 결과를 버립니다.
     const check = { el, rect, base, changed: false };
     check.observer = new MutationObserver((records) => {
-      for (const m of records) {
-        if (m.type === 'attributes' ? FRAME_TAGS.test(m.target.tagName) : [...m.addedNodes].some(hasFrame)) {
-          check.changed = true;
-          return;
-        }
-      }
+      if (framesChanged(records)) check.changed = true;
     });
     check.observer.observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['src', 'srcdoc', 'data', 'style', 'class', 'hidden'] });
     const checkId = crypto.randomUUID();
@@ -314,7 +334,7 @@
     if (!msg || msg.type !== 'itx-recheck' || sender.id !== chrome.runtime.id) return false;
     const check = pendingChecks.get(msg.id);
     // 감시가 놓친 경우(닫힌 shadow root 안 삽입 등)는 지금 시점의 전수 조사로 보완
-    const ok = !!check && !check.observer.takeRecords().some((m) => m.type === 'attributes' ? FRAME_TAGS.test(m.target.tagName) : [...m.addedNodes].some(hasFrame))
+    const ok = !!check && !framesChanged(check.observer.takeRecords())
       && !check.changed && check.el.isConnected && !framesOverlap(check.rect) && sameBox(baseBox(check.el), check.base);
     sendResponse({ ok });
     return false;
@@ -372,7 +392,9 @@
     if (entries.has(el)) return;
     while (entries.size >= MAX_LAYERS) removeEntry(entries.keys().next().value);
     const frame = document.createElement('iframe');
-    frame.src = `${LAYER_URL}?t=${encodeURIComponent(result.token)}`;
+    // 주소에는 비밀을 넣지 않습니다. 토큰은 이 스크립트만 들고 있다가, 이 프레임이 보낸 인사(nonce)와 함께
+    // 서비스 워커에 넘겨 그 프레임에만 글자가 가게 합니다.
+    frame.src = LAYER_URL;
     frame.setAttribute('scrolling', 'no');
     frame.setAttribute('title', 'Image Text');
     setImportant(frame, {
@@ -393,7 +415,7 @@
       visibility: 'visible',
       transform: 'none',
     });
-    const entry = { el, frame, boxes: result.boxes, frac, ready: false, active: false, w: 0, h: 0, readyTimer: 0, loads: 0 };
+    const entry = { el, frame, boxes: result.boxes, frac, token: result.token, ready: false, active: false, w: 0, h: 0, readyTimer: 0, loads: 0 };
     entries.set(el, entry);
     frameEntries.set(frame, entry);
     // 글자층 프레임은 스스로 다른 곳으로 이동하지 않습니다. 처음 이후의 load나 src 변경은 페이지가 건드린 것이므로 버립니다.
@@ -418,6 +440,11 @@
       removeEntry(el);
       return;
     }
+    if (!entry.frame.isConnected) {
+      // 페이지가 글자층 프레임을 없앰
+      failLayer(entry);
+      return;
+    }
     const box = textBox(entry);
     const visible = box.width > 0 && box.height > 0 && el.getClientRects().length > 0;
     entry.frame.style.setProperty('display', visible ? 'block' : 'none', 'important');
@@ -437,7 +464,14 @@
     if (e.origin !== EXT_ORIGIN || !e.data || typeof e.data.type !== 'string') return;
     for (const entry of entries.values()) {
       if (e.source !== entry.frame.contentWindow) continue;
-      if (e.data.type === 'itx-layer-ready') {
+      if (e.data.type === 'itx-hello' && typeof e.data.nonce === 'string' && entry.token) {
+        // 우리 프레임(e.source 확인)이 서비스 워커에 보낸 인사와 토큰을 묶습니다. 토큰은 한 번만 씁니다.
+        const token = entry.token;
+        entry.token = null;
+        send({ type: 'layer-bind', nonce: e.data.nonce, token }).then((res) => {
+          if (!res.ok) failLayer(entry);
+        });
+      } else if (e.data.type === 'itx-layer-ready') {
         entry.ready = true;
         clearTimeout(entry.readyTimer);
       } else if (e.data.type === 'itx-move' && Number.isFinite(e.data.x) && Number.isFinite(e.data.y) && Number.isFinite(e.data.t)) {

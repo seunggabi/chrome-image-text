@@ -108,6 +108,9 @@ const imageServer = await listen((req, res) => {
 const IMG_PORT = imageServer.address().port;
 const IMG_ORIGIN = `http://img.site.test:${IMG_PORT}`;
 
+// 실제 사이트처럼 모든 시험 페이지에 인라인 SVG와 MathML을 둡니다(이미지와 겹치지 않는 오른쪽 아래).
+const DECOR = `<svg width="16" height="16" style="position:fixed;right:4px;bottom:4px"><circle cx="8" cy="8" r="6"/></svg>
+  <math style="position:fixed;right:30px;bottom:4px"><mi>x</mi></math>`;
 const img = (src, attrs = 'width="900" height="320"') => `<img id="target" src="${src}" ${attrs}>`;
 const PAGES = {
   plain: img(`${IMG_ORIGIN}/ko.png`),
@@ -196,6 +199,20 @@ const PAGES = {
         f.onload = () => setTimeout(() => { f.remove(); ok(); }, 300);
       });
     </script>`,
+  // 글자층 프레임 주소를 보고 같은 주소로 자기 프레임을 띄움(경합), remove면 진짜 프레임도 없앰
+  steal: `${img(`${IMG_ORIGIN}/ko.png?steal`)}
+    <script>
+      new MutationObserver((ms) => { for (const m of ms) for (const n of m.addedNodes) {
+        if (n.tagName === 'IFRAME' && n.src.startsWith('chrome-extension://') && !n.dataset.mine) {
+          const f = document.createElement('iframe');
+          f.dataset.mine = '1';
+          f.src = n.src;
+          f.style.cssText = 'position:absolute;left:20px;top:400px;width:900px;height:320px;border:0';
+          document.body.appendChild(f);
+          if (location.search.includes('remove')) n.remove();
+        }
+      } }).observe(document.documentElement, { childList: true, subtree: true });
+    </script>`,
   // 우리 글자층 컨테이너(#__itx_root) 안에 다른 출처 문서를 넣어 캡처 겹침 검사를 피하려는 시도
   spoof: `${img(`${IMG_ORIGIN}/ko.png?spoof`)}
     <img id="b" width="900" height="320" style="display:block;margin-top:40px">
@@ -227,7 +244,7 @@ const pageServer = await listen((req, res) => {
       ? { 'Content-Security-Policy': "default-src 'none'; img-src *; frame-src 'none'; child-src 'none'; style-src 'unsafe-inline'" }
       : {};
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...csp });
-    res.end(`<!doctype html><meta charset="utf-8"><title>${name}</title><body style="margin: 20px">${PAGES[name]}</body>`);
+    res.end(`<!doctype html><meta charset="utf-8"><title>${name}</title><body style="margin: 20px">${PAGES[name]}${DECOR}</body>`);
   } else if (name === 'navigated') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end('<!doctype html><title>navigated</title>링크로 이동했습니다');
@@ -741,6 +758,28 @@ try {
     const after = await stats();
     record('[보안] 캡처 전 검사와 재검사 사이에 iframe을 넣었다 빼도 결과를 버림',
       waited && after.layers === before.layers && after.discarded === before.discarded + 1, JSON.stringify({ waited, before, after }));
+    await page.close();
+  }
+  for (const mode of ['race', 'remove']) {
+    // 페이지가 글자층 프레임과 같은 주소로 자기 프레임을 띄워도 글자를 받지 못함
+    const page = await context.newPage();
+    await page.goto(`${PAGE_ORIGIN}/steal?${mode}`);
+    await page.waitForFunction(() => { const e = document.getElementById('target'); return e && e.complete && e.naturalWidth; });
+    const p = await imagePoint(page, GLYPHS.blank.x, GLYPHS.blank.y);
+    await page.mouse.move(p.x + 200, p.y + 300);
+    await page.mouse.move(p.x, p.y, { steps: 30 });
+    await page.waitForTimeout(9000);
+    const pageFrames = [];
+    for (const f of page.frames()) {
+      if (!f.url().startsWith(`chrome-extension://${EXT_ID}/`)) continue;
+      const el = await f.frameElement().catch(() => null);
+      const mine = el ? await el.evaluate((n) => !!n.dataset.mine).catch(() => false) : false;
+      if (mine) pageFrames.push(await f.evaluate(() => document.body.innerText.trim()).catch((e) => `ERR ${e.message}`));
+    }
+    const toast = await page.evaluate(() => (document.getElementById('__itx_toast') || {}).textContent || '');
+    const ok = pageFrames.length > 0 && pageFrames.every((t) => t === '') && (mode === 'race' || toast.includes('글자층을 띄울 수 없습니다'));
+    record(`[보안] 페이지가 글자층 프레임 주소로 자기 프레임을 띄워도 글자를 받지 못함(${mode === 'race' ? '경합' : '진짜 프레임 제거, 안내 표시'})`,
+      ok, JSON.stringify({ pageFrames, toast }));
     await page.close();
   }
   {

@@ -163,9 +163,57 @@ async function encodePng(bitmap, scale) {
   return canvas.convertToBlob({ type: 'image/png' });
 }
 
+const MAX_DECODE_EDGE = 20000;
+const MAX_DECODE_PIXELS = 60_000_000; // RGBA 약 240 MB
+
+function tooLarge(w, h) {
+  return w > MAX_DECODE_EDGE || h > MAX_DECODE_EDGE || w * h > MAX_DECODE_PIXELS;
+}
+
+/** PNG·GIF·JPEG·WebP 헤더에서 크기를 읽습니다. 모르면 null. */
+function imageSize(b) {
+  const u16be = (i) => (b[i] << 8) | b[i + 1];
+  const u16le = (i) => b[i] | (b[i + 1] << 8);
+  const u32be = (i) => ((b[i] << 24) >>> 0) + (b[i + 1] << 16) + (b[i + 2] << 8) + b[i + 3];
+  if (b.length >= 24 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) {
+    return { width: u32be(16), height: u32be(20) };
+  }
+  if (b.length >= 10 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) {
+    return { width: u16le(6), height: u16le(8) };
+  }
+  if (b.length >= 4 && b[0] === 0xff && b[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < b.length) {
+      if (b[i] !== 0xff) { i++; continue; }
+      const marker = b[i + 1];
+      if (marker === 0xff) { i++; continue; }
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { i += 2; continue; }
+      // SOF0~SOF15 (DHT·JPG·DAC 제외)
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        return { width: u16be(i + 7), height: u16be(i + 5) };
+      }
+      i += 2 + u16be(i + 2);
+    }
+    return null;
+  }
+  if (b.length >= 30 && b[0] === 0x52 && b[1] === 0x49 && b[8] === 0x57 && b[9] === 0x45) {
+    const chunk = String.fromCharCode(b[12], b[13], b[14], b[15]);
+    if (chunk === 'VP8X') return { width: 1 + (b[24] | (b[25] << 8) | (b[26] << 16)), height: 1 + (b[27] | (b[28] << 8) | (b[29] << 16)) };
+    if (chunk === 'VP8 ') return { width: u16le(26) & 0x3fff, height: u16le(28) & 0x3fff };
+    if (chunk === 'VP8L') {
+      const v = b[21] | (b[22] << 8) | (b[23] << 16) | (b[24] << 24);
+      return { width: (v & 0x3fff) + 1, height: ((v >>> 14) & 0x3fff) + 1 };
+    }
+  }
+  return null;
+}
+
 /** host로 보낼 base64 PNG를 만듭니다. 브라우저가 디코드한 픽셀을 항상 PNG로 다시 인코딩하고, 너무 크면 줄입니다. */
 async function prepareImage(blob) {
   if (/svg/i.test(blob.type)) throw new OcrError('SVG는 화면 캡처로 처리합니다', 'need-capture');
+  // 디코드 전에 헤더의 크기로 초대형 이미지를 거릅니다(메모리 보호). 형식을 모르면 디코드 직후 확인합니다.
+  const size = imageSize(new Uint8Array(await blob.arrayBuffer()));
+  if (size && tooLarge(size.width, size.height)) throw new OcrError('이미지가 너무 큽니다', 'too-large');
   let bitmap;
   try {
     bitmap = await createImageBitmap(blob);
@@ -173,6 +221,7 @@ async function prepareImage(blob) {
     throw new OcrError('이미지를 디코딩하지 못했습니다', 'need-capture');
   }
   try {
+    if (tooLarge(bitmap.width, bitmap.height)) throw new OcrError('이미지가 너무 큽니다', 'too-large');
     let scale = Math.min(1, MAX_EDGE / Math.max(bitmap.width, bitmap.height));
     for (;;) {
       const png = await encodePng(bitmap, scale);
@@ -394,6 +443,12 @@ async function ocrCapture(sender, rect, viewportWidth, checkId) {
   } catch (e) {
     throw new OcrError(`화면을 캡처하지 못했습니다: ${e.message || e}`, 'capture-failed');
   }
+  // 캡처 직후에도 그 탭이 여전히 같은 창의 활성 탭이고 같은 출처인지 다시 확인합니다.
+  const after = await chrome.tabs.get(tab.id).catch(() => null);
+  if (!after || !after.active || after.windowId !== tab.windowId || originOf(after.url) !== originOf(sender.url)) {
+    stats.discarded++;
+    throw new OcrError('캡처하는 동안 탭이 바뀌어 결과를 버렸습니다', 'capture-failed');
+  }
   // 캡처 직후, 그 사이 다른 프레임이 겹치거나 요소가 움직이지 않았는지 콘텐츠 스크립트에 다시 확인합니다.
   const recheck = await chrome.tabs.sendMessage(tab.id, { type: 'itx-recheck', id: checkId }, { frameId: 0 }).catch(() => null);
   if (!recheck || recheck.ok !== true) {
@@ -448,15 +503,47 @@ function publicResult(tabId, result) {
   };
 }
 
-function takeToken(token, sender) {
+function takeToken(token, tabId) {
   const entry = typeof token === 'string' ? tokens.get(token) : null;
   if (!entry) return null;
-  // 같은 탭 안의 확장 글자층 프레임만, 한 번만, 유효 시간 안에만
-  if (!sender.tab || sender.tab.id !== entry.tabId || !sender.url || !sender.url.startsWith(LAYER_URL)) return null;
+  // 같은 탭에서만, 한 번만, 유효 시간 안에만
+  if (tabId !== entry.tabId) return null;
   tokens.delete(token);
   if (Date.now() - entry.created > TOKEN_TTL_MS) return null;
   stats.layers++;
   return entry.lines;
+}
+
+/**
+ * 글자층 프레임의 인사(hello)와 콘텐츠 스크립트의 묶기(bind)를 nonce로 맞춥니다. 둘 다 오면 같은 탭인지, 토큰이 그 탭 것인지
+ * 확인하고 인사를 보낸 그 프레임에만 글자로 답합니다. 한쪽만 오면 LAYER_MEET_MS 뒤 실패로 답합니다.
+ */
+const meets = new Map();
+const LAYER_MEET_MS = 10000;
+
+function layerMeet(nonce, kind, part) {
+  let m = meets.get(nonce);
+  if (!m) {
+    m = {};
+    m.timer = setTimeout(() => {
+      meets.delete(nonce);
+      if (m.hello) m.hello.respond({ ok: false });
+      if (m.bind) m.bind.respond({ ok: false });
+    }, LAYER_MEET_MS);
+    meets.set(nonce, m);
+  }
+  if (m[kind]) {
+    // 같은 nonce로 두 번 오면 둘 다 거부
+    part.respond({ ok: false });
+    return;
+  }
+  m[kind] = part;
+  if (!m.hello || !m.bind) return;
+  clearTimeout(m.timer);
+  meets.delete(nonce);
+  const lines = m.hello.tabId === m.bind.tabId ? takeToken(m.bind.token, m.bind.tabId) : null;
+  m.hello.respond(lines ? { ok: true, lines } : { ok: false });
+  m.bind.respond({ ok: !!lines });
 }
 
 // ---------------------------------------------------------------------------
@@ -533,10 +620,23 @@ chrome.runtime.onInstalled.addListener(async (details) => {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg.type !== 'string') return false;
 
-  if (msg.type === 'layer-data') {
-    const lines = takeToken(msg.token, sender);
-    sendResponse(lines ? { ok: true, lines } : { ok: false });
-    return false;
+  if (msg.type === 'layer-hello') {
+    // 확장 글자층 프레임의 인사: 묶일 때까지(또는 시간 초과) 답을 미룹니다.
+    if (typeof msg.nonce !== 'string' || !sender.tab || !sender.url || !sender.url.startsWith(LAYER_URL)) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    layerMeet(msg.nonce, 'hello', { tabId: sender.tab.id, respond: sendResponse });
+    return true;
+  }
+  if (msg.type === 'layer-bind') {
+    // 콘텐츠 스크립트가 자기가 만든 프레임의 nonce와 토큰을 묶음
+    if (typeof msg.nonce !== 'string' || typeof msg.token !== 'string' || !sender.tab || (sender.url || '').startsWith(LAYER_URL)) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    layerMeet(msg.nonce, 'bind', { tabId: sender.tab.id, token: msg.token, respond: sendResponse });
+    return true;
   }
   if (msg.type === 'open-options') {
     chrome.runtime.openOptionsPage();
