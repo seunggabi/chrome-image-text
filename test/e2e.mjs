@@ -77,6 +77,10 @@ const imageServer = await listen((req, res) => {
     held.splice(0).forEach((r) => { r.writeHead(200, { 'Content-Type': 'image/png' }); r.end(png); });
     res.writeHead(200, { 'Access-Control-Allow-Origin': '*' });
     res.end('ok');
+  } else if (p === '/sbx.png') {
+    // 이미지를 직접 연 문서(이미지 문서)에 CSP sandbox (raw.githubusercontent.com과 같은 방식)
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox" });
+    res.end(png);
   } else if (p === '/secrethold.html') {
     // 내용은 바로 그리지만 응답을 끝내지 않아 load 이벤트가 늦게 오는 문서
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -199,6 +203,9 @@ const PAGES = {
         f.onload = () => setTimeout(() => { f.remove(); ok(); }, 300);
       });
     </script>`,
+  // CSP sandbox 페이지(스크립트 금지) / sandbox allow-scripts(출처 opaque)
+  sbxpage: img(`${IMG_ORIGIN}/ko.png?sbxpage`),
+  sbxscripts: img(`${IMG_ORIGIN}/ko.png?sbxscripts`),
   // 글자층 프레임 주소를 보고 같은 주소로 자기 프레임을 띄움(경합), remove면 진짜 프레임도 없앰
   steal: `${img(`${IMG_ORIGIN}/ko.png?steal`)}
     <script>
@@ -242,7 +249,9 @@ const pageServer = await listen((req, res) => {
   } else if (PAGES[name]) {
     const csp = name === 'csp'
       ? { 'Content-Security-Policy': "default-src 'none'; img-src *; frame-src 'none'; child-src 'none'; style-src 'unsafe-inline'" }
-      : {};
+      : name === 'sbxpage' ? { 'Content-Security-Policy': 'sandbox' }
+        : name === 'sbxscripts' ? { 'Content-Security-Policy': 'sandbox allow-scripts' }
+          : {};
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...csp });
     res.end(`<!doctype html><meta charset="utf-8"><title>${name}</title><body style="margin: 20px">${PAGES[name]}${DECOR}</body>`);
   } else if (name === 'navigated') {
@@ -552,9 +561,92 @@ async function securityCases() {
   }
 }
 
+/** 다른 페이지(일반 출처)에서 시스템이 아닌 브라우저 클립보드를 읽습니다(sandbox 문서는 클립보드 API를 못 씀). */
+async function readClipboard() {
+  const p = await context.newPage();
+  await p.goto(`${PAGE_ORIGIN}/navigated`);
+  const text = await p.evaluate(() => navigator.clipboard.readText()).catch((e) => `ERR ${e.message}`);
+  await p.close();
+  return text;
+}
+
+async function writeClipboard(text) {
+  const p = await context.newPage();
+  await p.goto(`${PAGE_ORIGIN}/navigated`);
+  await p.evaluate((t) => navigator.clipboard.writeText(t), text).catch(() => {});
+  await p.close();
+}
+
+async function sandboxCases() {
+  for (const [label, url] of [
+    ['sandbox 이미지 문서(이미지를 직접 연 탭)', `${IMG_ORIGIN}/sbx.png`],
+    ['sandbox HTML 페이지', `${PAGE_ORIGIN}/sbxpage`],
+    ['sandbox allow-scripts 페이지(출처 opaque)', `${PAGE_ORIGIN}/sbxscripts`],
+  ]) {
+    await writeClipboard('(비어 있음)');
+    const page = await context.newPage();
+    await page.goto(url);
+    await page.waitForFunction(() => { const e = document.querySelector('img'); return e && e.complete && e.naturalWidth; });
+    await page.evaluate(() => { document.querySelector('img').id = 'target'; });
+    const before = await stats();
+    const p = await imagePoint(page, GLYPHS.blank.x, GLYPHS.blank.y);
+    await page.mouse.move(p.x + 200, p.y + 300);
+    await page.mouse.move(p.x, p.y, { steps: 30 });
+    const started = Date.now();
+    let ready = false;
+    while (Date.now() - started < 15000 && !ready) {
+      ready = (await stats()).layers > before.layers;
+      if (!ready) await page.waitForTimeout(100);
+    }
+    record(`[sandbox] ${label}: 글자층 준비`, ready, JSON.stringify({ before, after: await stats() }));
+    if (ready) {
+      await page.waitForTimeout(1500);
+      const a = await imagePoint(page, MULTI[0][0], MULTI[0][1]);
+      const b = await imagePoint(page, MULTI[1][0], MULTI[1][1]);
+      // sandbox 문서에서 Playwright의 mouse.down→move는 (확장이 없어도) 탭을 닫아 버리므로 CDP 마우스 이벤트를 직접 보냅니다.
+      const cdp = await context.newCDPSession(page);
+      const ev = (type, x, y, buttons) => cdp.send('Input.dispatchMouseEvent', { type, x, y, button: buttons || type !== 'mouseMoved' ? 'left' : 'none', buttons, clickCount: 1 });
+      await ev('mouseMoved', a.x + 6, a.y, 0);
+      await ev('mouseMoved', a.x, a.y, 0);
+      await page.waitForTimeout(150);
+      await ev('mousePressed', a.x, a.y, 1);
+      for (let i = 1; i <= 16; i++) await ev('mouseMoved', a.x + ((b.x - a.x) * i) / 16, a.y + ((b.y - a.y) * i) / 16, 1);
+      await ev('mouseReleased', b.x, b.y, 0);
+      await cdp.detach();
+      await page.keyboard.press('ControlOrMeta+c');
+      await page.waitForTimeout(800);
+      // 페이지(이 문서)가 글자를 읽을 수 있는지
+      const leak = await page.evaluate(() => {
+        const sel = getSelection();
+        const out = [sel.toString()];
+        for (const c of 'aeiou0123456789이가다는의에를스트'.split('')) {
+          sel.removeAllRanges();
+          if (window.find(c, false, false, true)) {
+            sel.collapseToStart(); sel.modify('extend', 'forward', 'documentboundary'); out.push(sel.toString());
+            sel.collapseToStart(); sel.modify('extend', 'backward', 'documentboundary'); out.push(sel.toString());
+          }
+        }
+        sel.removeAllRanges();
+        out.push(document.documentElement.textContent, document.documentElement.innerText);
+        for (const el of document.querySelectorAll('*')) for (const at of el.attributes) out.push(at.value);
+        return out.join(' | ');
+      });
+      const clip = await readClipboard();
+      checkCopy(`[sandbox] ${label}: 여러 줄 드래그 → Cmd+C`, { clipboard: clip, pageSelection: '' }, TWO_LINES);
+      record(`[sandbox] ${label}: 페이지가 글자를 읽지 못함(find+modify, getSelection, DOM·속성 전수)`, !/드래그|Live|2026|가격/.test(leak), leak.slice(0, 160));
+    }
+    await page.close();
+  }
+}
+
 try {
+  if (process.env.SANDBOX_ONLY === '1') {
+    await sandboxCases();
+    throw new Error('SECURITY_ONLY');
+  }
   await securityCases();
   if (process.env.SECURITY_ONLY === '1') throw new Error('SECURITY_ONLY');
+  await sandboxCases();
   {
     const before = await stats();
     const page = await openPage('plain');
