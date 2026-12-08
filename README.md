@@ -2,6 +2,10 @@
 
 ![데모: 이미지 위에 마우스를 올리고 글자를 드래그해 복사한 뒤 붙여넣기](docs/demo.gif)
 
+실제 사이트 예시 — LinkedIn 프로필 배경 사진 속 글자를 드래그해 복사하고 검색창에 붙여넣기:
+
+![LinkedIn 프로필 배경 사진의 글자를 드래그해 복사한 뒤 검색창에 붙여넣는 화면](docs/demo-linkedin.gif)
+
 웹페이지 **이미지 안의 글자를 마우스로 드래그해 선택하고 복사**하는 Chrome 확장입니다(Manifest V3).
 macOS의 Live Text처럼 동작하며, 글자 인식(OCR)은 이 컴퓨터 안에서만 합니다(macOS: Apple Vision).
 이미지를 외부 서버로 보내지 않습니다.
