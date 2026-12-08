@@ -7,6 +7,8 @@
 //   인사하고 그 nonce를 알려 오면(e.source가 우리 프레임인지 확인), 이 스크립트가 nonce와 토큰을 서비스 워커에 넘기고,
 //   서비스 워커는 인사를 보낸 그 프레임에만 글자를 줍니다. 글자층은 다른 출처의 문서라 페이지 스크립트가 글자·선택을
 //   읽을 수 없습니다. 페이지는 글자층의 생성·실패 여부, 줄 상자 위치, nonce는 알 수 있습니다.
+// - sandbox 문서(출처 opaque)나 글자층 프레임이 인사하지 않는 경우에는 글자 없는 상자 방식(addBoxEntry)을 씁니다.
+//   선택은 줄·단어 상자로 그리고, 복사는 선택 범위만 서비스 워커에 보내 서비스 워커가 클립보드에 씁니다.
 // - 화면 캡처 검사(겹친 프레임, 검사 구간의 DOM 변화)는 예외가 나면 "바뀜/겹침"으로 처리합니다. MutationObserver는
 //   shadow root 안의 변화를 보지 못하므로 재검사 때 shadow root까지 전수 조사로 보완합니다.
 // - 글자층은 평소 마우스를 받지 않고(pointer-events: none), 마우스가 줄 상자 위에 올 때만 받습니다.
@@ -22,6 +24,9 @@
   const HOVER_DELAY_MS = 300; // 마우스를 이만큼 머물러야 OCR 시작
   const MOVE_THROTTLE_MS = 100;
   const LAYER_READY_TIMEOUT_MS = 5000;
+  const LAYER_HELLO_TIMEOUT_MS = 1500;
+  // sandbox 문서(CSP sandbox, sandbox iframe)는 출처가 opaque("null")입니다.
+  const SANDBOXED = self.origin === 'null';
   const MAX_LAYERS = 40;
   // 줄 상자 판정 여유(px). 마우스가 글자에 닿기 조금 전에 글자층이 마우스를 받게 해 두어,
   // 프레임 전환이 화면에 반영되기 전에 누르는 경우를 줄입니다.
@@ -93,16 +98,18 @@
   }
 
   /** 글자층을 띄우지 못했거나 페이지가 건드린 경우: 글자층 없이 끝내고 알립니다(fail closed). */
-  function failLayer(entry) {
+  function failLayer(entry, message) {
     if (entries.get(entry.el) !== entry) return;
     removeEntry(entry.el);
-    showToast('Image Text: 이 페이지에서는 글자층을 띄울 수 없습니다(페이지 보안 정책 등).');
+    showToast(message || 'Image Text: 이 페이지에서는 글자층을 띄울 수 없습니다(페이지 보안 정책 등).');
   }
 
   function removeEntry(el) {
     const entry = entries.get(el);
     if (!entry) return;
     clearTimeout(entry.readyTimer);
+    clearTimeout(entry.helloTimer);
+    if (boxDrag === entry) boxDrag = null;
     if (entry.srcObserver) entry.srcObserver.disconnect();
     entry.frame.remove();
     entries.delete(el);
@@ -391,6 +398,11 @@
   function addEntry(el, result, frac) {
     if (entries.has(el)) return;
     while (entries.size >= MAX_LAYERS) removeEntry(entries.keys().next().value);
+    // sandbox 문서(출처가 opaque)에서는 하위 프레임도 sandbox를 물려받아 글자층 프레임의 스크립트가 돌지 않습니다.
+    if (SANDBOXED) {
+      addBoxEntry(el, result, frac);
+      return;
+    }
     const frame = document.createElement('iframe');
     // 주소에는 비밀을 넣지 않습니다. 토큰은 이 스크립트만 들고 있다가, 이 프레임이 보낸 인사(nonce)와 함께
     // 서비스 워커에 넘겨 그 프레임에만 글자가 가게 합니다.
@@ -403,7 +415,7 @@
       margin: '0',
       padding: '0',
       background: 'transparent',
-      'color-scheme': 'normal',
+      'color-scheme': 'only light',
       'pointer-events': 'none',
       display: 'block',
       'z-index': '2147483646',
@@ -432,7 +444,134 @@
     entry.readyTimer = setTimeout(() => {
       if (!entry.ready) failLayer(entry);
     }, LAYER_READY_TIMEOUT_MS);
+    // 글자층 프레임은 보통 바로 인사합니다. 출처가 있는 문서에서 인사가 없으면 상자 방식으로 낮추지 않고 닫습니다.
+    // (페이지가 프레임을 방해해 상자 방식을 강제하지 못하게 함. 상자 방식은 출처가 opaque인 문서에서만 씁니다.)
+    entry.helloTimer = setTimeout(() => {
+      if (entries.get(el) !== entry || entry.helloSeen) return;
+      failLayer(entry, 'Image Text: 이 페이지의 보안 설정 때문에 글자층을 띄울 수 없습니다.');
+    }, LAYER_HELLO_TIMEOUT_MS);
   }
+
+  // ---------------------------------------------------------------------------
+  // 상자 방식 글자층(대체 경로): 프레임을 쓸 수 없는 문서용. 글자 없이 줄·단어 상자만으로 선택을 그리고,
+  // 복사할 때는 선택 범위(줄·단어 번호)만 서비스 워커에 보내 서비스 워커가 클립보드에 씁니다.
+  // 글자는 이 스크립트에도, 페이지 문서에도 들어오지 않습니다.
+
+  const SELECT_COLOR = 'rgba(0, 110, 255, 0.35)';
+  let boxDrag = null; // 드래그 중인 상자 방식 entry
+
+  function pct(v) {
+    return `${(v * 100).toFixed(4)}%`;
+  }
+
+  function addBoxEntry(el, result, frac) {
+    const words = Array.isArray(result.words) ? result.words : [];
+    if (!result.token || words.length !== result.boxes.length) return;
+    const node = document.createElement('div');
+    setImportant(node, { position: 'absolute', margin: '0', padding: '0', border: '0', 'pointer-events': 'none', 'z-index': '2147483646', display: 'block' });
+    const hl = document.createElement('div');
+    setImportant(hl, { position: 'absolute', left: '0', top: '0', width: '100%', height: '100%', 'pointer-events': 'none' });
+    node.appendChild(hl);
+    const entry = { el, frame: node, boxMode: true, hl, boxes: result.boxes, words, frac, token: result.token, sel: null, ready: false, active: false };
+    result.boxes.forEach((b) => {
+      const hit = document.createElement('div');
+      setImportant(hit, {
+        position: 'absolute', left: pct(b.x), top: pct(b.y), width: pct(b.w), height: pct(b.h),
+        cursor: 'text', 'pointer-events': 'auto', background: 'transparent', margin: '0', padding: '0', border: '0',
+      });
+      hit.__itxEntry = entry;
+      node.appendChild(hit);
+    });
+    entries.set(el, entry);
+    ensureRoot().appendChild(node);
+    resizeObserver.observe(el);
+    place(entry);
+    send({ type: 'layer-fallback', token: entry.token }).then((res) => {
+      if (!res.ok) failLayer(entry, 'Image Text: 이 페이지의 보안 설정 때문에 글자층을 띄울 수 없습니다.');
+      else entry.ready = true;
+    });
+  }
+
+  /** 상자 방식 entry에서 뷰포트 좌표에 가장 가까운 [줄, 단어]. */
+  function wordAt(entry, x, y) {
+    const b = entry.box;
+    const fx = (x - b.left) / b.width;
+    const fy = (y - b.top) / b.height;
+    let li = 0;
+    let best = Infinity;
+    entry.boxes.forEach((r, i) => {
+      const d = fy < r.y ? r.y - fy : fy > r.y + r.h ? fy - r.y - r.h : 0;
+      if (d < best) { best = d; li = i; }
+    });
+    const ws = entry.words[li];
+    let wi = 0;
+    best = Infinity;
+    ws.forEach((w, i) => {
+      const d = fx < w.x ? w.x - fx : fx > w.x + w.w ? fx - w.x - w.w : 0;
+      if (d < best) { best = d; wi = i; }
+    });
+    return [li, wi];
+  }
+
+  function orderedSel(sel) {
+    const [a, b] = [sel.a, sel.b];
+    return a[0] < b[0] || (a[0] === b[0] && a[1] <= b[1]) ? [a, b] : [b, a];
+  }
+
+  function drawSelection(entry) {
+    entry.hl.replaceChildren();
+    if (!entry.sel) return;
+    const [a, b] = orderedSel(entry.sel);
+    for (let li = a[0]; li <= b[0]; li++) {
+      const ws = entry.words[li];
+      const from = ws[li === a[0] ? a[1] : 0];
+      const to = ws[li === b[0] ? b[1] : ws.length - 1];
+      const line = entry.boxes[li];
+      const div = document.createElement('div');
+      setImportant(div, {
+        position: 'absolute', left: pct(from.x), top: pct(line.y), width: pct(to.x + to.w - from.x), height: pct(line.h),
+        background: SELECT_COLOR, 'pointer-events': 'none',
+      });
+      entry.hl.appendChild(div);
+    }
+  }
+
+  function clearBoxSelections(except) {
+    for (const entry of entries.values()) {
+      if (entry.boxMode && entry !== except && entry.sel) {
+        entry.sel = null;
+        drawSelection(entry);
+      }
+    }
+  }
+
+  window.addEventListener('mousedown', (e) => {
+    if (!e.isTrusted || e.button !== 0) return;
+    const entry = e.target && e.target.__itxEntry;
+    clearBoxSelections(entry);
+    if (!entry || !entry.ready || entries.get(entry.el) !== entry) return;
+    e.preventDefault(); // 페이지 글자 선택·이미지 끌기 대신 글자층 선택
+    const w = wordAt(entry, e.clientX, e.clientY);
+    entry.sel = { a: w, b: w };
+    boxDrag = entry;
+    drawSelection(entry);
+  }, true);
+
+  window.addEventListener('mouseup', (e) => {
+    if (e.isTrusted) boxDrag = null;
+  }, true);
+
+  window.addEventListener('keydown', (e) => {
+    if (!e.isTrusted || !(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== 'c') return;
+    for (const entry of entries.values()) {
+      if (!entry.boxMode || !entry.sel) continue;
+      const [a, b] = orderedSel(entry.sel);
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      send({ type: 'copy-range', token: entry.token, from: a, to: b });
+      return;
+    }
+  }, true);
 
   function place(entry) {
     const el = entry.el;
@@ -465,6 +604,7 @@
     for (const entry of entries.values()) {
       if (e.source !== entry.frame.contentWindow) continue;
       if (e.data.type === 'itx-hello' && typeof e.data.nonce === 'string' && entry.token) {
+        clearTimeout(entry.helloTimer);
         // 우리 프레임(e.source 확인)이 서비스 워커에 보낸 인사와 토큰을 묶습니다. 토큰은 한 번만 씁니다.
         const token = entry.token;
         entry.token = null;
@@ -546,7 +686,12 @@
     if (!e.isTrusted) return; // 페이지가 만든 가짜 이벤트는 무시
     // 글자 위에서는 즉시 글자층이 마우스를 받게(I-beam 커서, 드래그 선택)
     for (const entry of entries.values()) {
-      if (entry.ready) setActive(entry, e.buttons === 0 && overText(entry, e.clientX, e.clientY));
+      if (entry.boxMode) {
+        if (boxDrag === entry && e.buttons & 1 && entry.box) {
+          entry.sel.b = wordAt(entry, e.clientX, e.clientY);
+          drawSelection(entry);
+        }
+      } else if (entry.ready) setActive(entry, e.buttons === 0 && overText(entry, e.clientX, e.clientY));
     }
     // OCR 대상 판단은 너무 자주 하지 않되, 마지막 위치는 반드시 처리합니다(마우스가 멈춘 곳이 기준).
     pendingMove = { target: e.target, clientX: e.clientX, clientY: e.clientY };

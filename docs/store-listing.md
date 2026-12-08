@@ -52,17 +52,19 @@ Note: a small local helper (native messaging host) is required for OCR. The opti
 
 ## 권한 사용 사유
 
-manifest의 권한은 `nativeMessaging`, `storage`, 호스트 권한 `<all_urls>`, 그리고 모든 URL에 대한 콘텐츠 스크립트입니다.
+manifest의 권한은 `nativeMessaging`, `storage`, `offscreen`, `clipboardWrite`, 호스트 권한 `<all_urls>`, 그리고 모든 URL에 대한 콘텐츠 스크립트입니다.
 
 | 권한 | 사유 |
 |---|---|
 | `nativeMessaging` | 글자 인식(OCR)을 기기 안의 도우미 프로그램(macOS Apple Vision 등)에 맡기기 위해 씁니다. 이미지를 외부 서버로 보내지 않기 위한 방식입니다. |
 | `storage` | 사용자가 꺼 둔 사이트 목록을 기기에 저장합니다. |
+| `offscreen`, `clipboardWrite` | 보안 설정(sandbox) 때문에 글자층 프레임을 쓸 수 없는 페이지(예: 이미지를 새 탭에서 직접 연 경우)에서, 사용자가 선택하고 Cmd+C를 누른 글자를 클립보드에 쓰기 위해서만 씁니다. 인식한 글자를 웹페이지에 넣지 않으려고 확장의 보이지 않는 문서에서 복사합니다. |
 | 호스트 권한 `<all_urls>` | (1) 사용자가 마우스를 올린 이미지의 원본 바이트를 서비스 워커에서 쿠키 없이 가져오기 위해 씁니다(주소에 적힌 호스트가 IP 문자열·로컬 이름 등 내부망이면 가져오지 않음). 이미지는 대부분 페이지와 다른 출처(CDN)에 있어, 페이지 안 canvas로는 교차 출처 제한 때문에 읽을 수 없습니다. (2) `blob:`·canvas·CSS 배경, 로그인해야 보이는 이미지처럼 주소로 가져올 수 없는 이미지는 `chrome.tabs.captureVisibleTab`으로 화면의 그 영역만 잘라 인식하는데, 이 API에 호스트 권한이 필요합니다. (3) 어느 사이트의 이미지에서든 글자 레이어를 띄우기 위해 콘텐츠 스크립트를 모든 페이지에 넣습니다. 이미지 가져오기·캡처는 사용자가 이미지 위에 마우스를 올렸을 때 그 이미지 하나에 대해서만 합니다. |
 
 (EN)
 - `nativeMessaging`: OCR is performed by a local helper program (Apple Vision on macOS) so the extension does not send images off the device.
 - `storage`: stores the list of sites where the user turned the extension off.
+- `offscreen`, `clipboardWrite`: on pages whose security settings (sandbox) block the extension's text-layer frame (for example an image opened directly in its own tab), copy the text the user selected and copied with Cmd+C to the clipboard from an extension offscreen document, so the recognized text never enters the web page.
 - `<all_urls>` host permission: (1) fetch the bytes of the image the user hovers, from the service worker, without cookies/credentials (URLs whose host is a private/loopback IP literal or a local name are not fetched) — most images are served from other origins (CDNs), and canvas access in the page is blocked by cross-origin rules; (2) `chrome.tabs.captureVisibleTab` for images that cannot be fetched (blob:, canvas, CSS backgrounds, and images that require the user to be logged in, since the extension fetches without cookies), cropping only that image's area; (3) run the overlay content script on any site. Fetch/capture happens only for the single image the user hovers.
 
 ## 원격 코드 사용 여부
