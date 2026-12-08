@@ -45,7 +45,8 @@
   const entries = new Map(); // 대상 요소 -> { el, frame, boxes, frac, ready, active, w, h }
   const inflight = new Set();
   const pendingChecks = new Map(); // 캡처 재확인 id -> { el, rect, base }
-  let toastShown = false;
+  const frameEntries = new WeakMap(); // 우리가 만든 글자층 프레임 -> entry
+  const shownToasts = new Set();
 
   // ---------------------------------------------------------------------------
   // 켜기/끄기
@@ -77,8 +78,20 @@
     return root;
   }
 
+  /**
+   * 우리가 만든 글자층 프레임인지. 컨테이너가 페이지 문서 안에 있어 페이지도 그 안에 자기 프레임을 넣을 수 있으므로
+   * DOM 위치가 아니라 직접 만든 프레임 목록으로 판단하고, 다른 곳으로 이동(navigate)된 적이 있으면 제외합니다.
+   */
   function isOurFrame(el) {
-    return el instanceof HTMLIFrameElement && !!root && root.contains(el);
+    const entry = el instanceof HTMLIFrameElement ? frameEntries.get(el) : null;
+    return !!entry && entries.get(entry.el) === entry && entry.loads <= 1;
+  }
+
+  /** 글자층을 띄우지 못했거나 페이지가 건드린 경우: 글자층 없이 끝내고 알립니다(fail closed). */
+  function failLayer(entry) {
+    if (entries.get(entry.el) !== entry) return;
+    removeEntry(entry.el);
+    showToast('Image Text: 이 페이지에서는 글자층을 띄울 수 없습니다(페이지 보안 정책 등).');
   }
 
   function removeEntry(el) {
@@ -346,17 +359,20 @@
       visibility: 'visible',
       transform: 'none',
     });
-    const entry = { el, frame, boxes: result.boxes, frac, ready: false, active: false, w: 0, h: 0, readyTimer: 0 };
+    const entry = { el, frame, boxes: result.boxes, frac, ready: false, active: false, w: 0, h: 0, readyTimer: 0, loads: 0 };
     entries.set(el, entry);
+    frameEntries.set(frame, entry);
+    // 글자층 프레임은 스스로 다른 곳으로 이동하지 않습니다. 두 번째 load는 페이지가 프레임을 이동시킨 것이므로 버립니다.
+    frame.addEventListener('load', () => {
+      entry.loads++;
+      if (entry.loads > 1) failLayer(entry);
+    });
     ensureRoot().appendChild(frame);
     resizeObserver.observe(el);
     place(entry);
     // 페이지의 보안 정책 등으로 글자층이 뜨지 않으면 글자층 없이 끝냅니다(fail closed).
     entry.readyTimer = setTimeout(() => {
-      if (!entry.ready) {
-        removeEntry(el);
-        showToast('Image Text: 이 페이지에서는 글자층을 띄울 수 없습니다(페이지 보안 정책 등).');
-      }
+      if (!entry.ready) failLayer(entry);
     }, LAYER_READY_TIMEOUT_MS);
   }
 
@@ -393,7 +409,7 @@
         const b = entry.box;
         if (b) setActive(entry, e.data.pressed === true || overText(entry, b.left + e.data.x, b.top + e.data.y), e.data.t);
       } else if (e.data.type === 'itx-layer-error') {
-        removeEntry(entry.el);
+        failLayer(entry);
       }
       return;
     }
@@ -479,8 +495,8 @@
   // 안내
 
   function showToast(text, onClick) {
-    if (toastShown || window.top !== window) return;
-    toastShown = true;
+    if (shownToasts.has(text) || window.top !== window) return;
+    shownToasts.add(text);
     const toast = document.createElement('div');
     toast.id = '__itx_toast';
     toast.textContent = text;

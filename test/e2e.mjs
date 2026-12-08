@@ -152,6 +152,33 @@ const PAGES = {
     <script>
       fetch('/same-origin-ko.png').then((r) => r.blob()).then((b) => { document.getElementById('target').src = URL.createObjectURL(b); });
     </script>`,
+  // 페이지가 우리 글자층 프레임을 다른 곳으로 이동시킴(바로 / 준비된 뒤) → 글자층 없이 끝내고 안내해야 함
+  hijack: `${img(`${IMG_ORIGIN}/ko.png?hijack`)}
+    <script>
+      new MutationObserver((ms) => { for (const m of ms) for (const n of m.addedNodes) {
+        if (n.tagName === 'IFRAME' && n.src.startsWith('chrome-extension://')) n.src = 'about:blank';
+      } }).observe(document.documentElement, { childList: true, subtree: true });
+    </script>`,
+  hijacklate: `${img(`${IMG_ORIGIN}/ko.png?hijacklate`)}
+    <script>
+      new MutationObserver((ms) => { for (const m of ms) for (const n of m.addedNodes) {
+        if (n.tagName === 'IFRAME' && n.src.startsWith('chrome-extension://')) setTimeout(() => { n.contentWindow.location = 'about:blank'; }, 2000);
+      } }).observe(document.documentElement, { childList: true, subtree: true });
+    </script>`,
+  // 우리 글자층 컨테이너(#__itx_root) 안에 다른 출처 문서를 넣어 캡처 겹침 검사를 피하려는 시도
+  spoof: `${img(`${IMG_ORIGIN}/ko.png?spoof`)}
+    <img id="b" width="900" height="320" style="display:block;margin-top:40px">
+    <script>
+      fetch('/same-origin-ko.png').then((r) => r.blob()).then((b) => { document.getElementById('b').src = URL.createObjectURL(b); });
+      window.attack = () => {
+        const r = document.getElementById('b').getBoundingClientRect();
+        const f = document.createElement('iframe');
+        f.src = '${IMG_ORIGIN}/secret.html';
+        f.style.cssText = 'position:absolute;left:' + (r.left + scrollX) + 'px;top:' + (r.top + scrollY) + 'px;width:900px;height:320px;border:0;pointer-events:none';
+        document.getElementById('__itx_root').appendChild(f);
+        return new Promise((ok) => { f.onload = ok; });
+      };
+    </script>`,
 };
 
 const pageServer = await listen((req, res) => {
@@ -621,6 +648,39 @@ try {
     const ms = await hoverAndRecognize(page, 4000);
     const after = await stats();
     record('iframe이 겹친 영역은 화면 캡처하지 않음', ms < 0 && after.capture === before.capture, JSON.stringify({ layer: ms >= 0, before, after }));
+    await page.close();
+  }
+  for (const [name, label] of [['hijack', '바로'], ['hijacklate', '준비된 뒤']]) {
+    // 페이지가 글자층 프레임을 다른 곳으로 이동시키면 글자층 없이 끝내고(fail closed) 안내
+    const page = await openPage(name);
+    const p = await imagePoint(page, GLYPHS.blank.x, GLYPHS.blank.y);
+    await page.mouse.move(p.x + 200, p.y + 300);
+    await page.mouse.move(p.x, p.y, { steps: 30 });
+    await page.waitForTimeout(8000);
+    const state = await page.evaluate(() => ({
+      frames: document.querySelectorAll('#__itx_root iframe').length,
+      toast: (document.getElementById('__itx_toast') || {}).textContent || '',
+    }));
+    record(`[fail closed] 페이지가 글자층 프레임을 ${label} 다른 곳으로 이동 → 글자층 제거·안내`,
+      state.frames === 0 && state.toast.includes('글자층을 띄울 수 없습니다'), JSON.stringify(state));
+    await page.close();
+  }
+  {
+    // 페이지가 #__itx_root 안에 넣은 다른 출처 프레임은 '우리 프레임'으로 취급하지 않음(캡처 거부)
+    const page = await openPage('spoof');
+    const okLayer = await recognized(page, '[보안] spoof 준비(첫 이미지)');
+    await page.waitForFunction(() => document.getElementById('b').complete && document.getElementById('b').naturalWidth);
+    await page.evaluate(() => window.attack());
+    const before = await stats();
+    const r = await page.evaluate(() => document.getElementById('b').getBoundingClientRect().toJSON());
+    await page.mouse.move(r.x + 850, r.y + 300 + 200);
+    await page.mouse.move(r.x + 850, r.y + 300, { steps: 30 });
+    await page.waitForTimeout(4000);
+    const after = await stats();
+    // (페이지가 넣은 프레임 자체에 SECRET이 있으므로, 여기서는 확장이 인식한 글자만 봅니다)
+    const text = await worker.evaluate(() => recentTexts.join('\n'));
+    record('[보안] 페이지가 글자층 컨테이너에 넣은 다른 출처 프레임이 겹치면 캡처하지 않음',
+      okLayer && after.capture === before.capture && !text.includes('SECRET'), JSON.stringify({ before, after, secret: text.includes('SECRET') }));
     await page.close();
   }
   {
