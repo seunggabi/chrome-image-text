@@ -6,7 +6,7 @@ html, body {
   height: 100%;
   overflow: hidden;
   background: transparent;
-  color-scheme: normal;
+  color-scheme: only light;
 }
 
 body {
