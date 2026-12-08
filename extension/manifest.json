@@ -6,7 +6,9 @@
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxi1X0HyEqU/2YhoeKz8nqUwh0YEcZvUyAv1/DA+5dxbTejtzoUF6dlrEoq2mhlUoZCPG5RQhFsvnPr5vkE8/OxuHZj7ANpF943tLkcnz7ahTz9hDmj8Z9RT6nIHaLF9VGbafXJghULk4XaphPZXQbFr/y+PKGPzT0ah1nErBTKVsLHR+tzoJBtOtG4FuK+bVW5bYygqBgBgaCZYlUu1LzFMycHElrlAy3G4aMFOEPPxRQ+dYkgu3yXdWDkEgPwZFWUmAHnS9DYmUc9YVeF15i4SP0AtdClHyqWxT+1oeHmSOUMm809V0MYlO7JqagBHg49viUQAJ0HJHnmD8f7TNkQIDAQAB",
   "permissions": [
     "nativeMessaging",
-    "storage"
+    "storage",
+    "offscreen",
+    "clipboardWrite"
   ],
   "host_permissions": [
     "<all_urls>"

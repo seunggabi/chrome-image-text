@@ -488,19 +488,73 @@ function randomToken() {
 
 function issueToken(tabId, result) {
   const now = Date.now();
-  for (const [k, v] of tokens) if (now - v.created > TOKEN_TTL_MS) tokens.delete(k);
+  for (const [k, v] of tokens) if (!v.boxMode && now - v.created > TOKEN_TTL_MS) tokens.delete(k);
   const token = randomToken();
   tokens.set(token, { tabId, lines: result.lines, created: now });
   return token;
 }
 
-/** 콘텐츠 스크립트에 주는 값: 글자 없이 줄 상자 위치(마우스가 글자 위에 있는지 판단용)와 토큰. */
+/** 줄의 단어(host가 단어 상자를 주지 않았으면 줄 상자를 글자 수 비율로 나눔). layer.js의 wordsOf와 같은 규칙. */
+function wordsOfLine(line) {
+  if (Array.isArray(line.words) && line.words.length) return line.words;
+  const parts = line.text.trim().split(/\s+/);
+  const total = parts.reduce((n, p) => n + p.length, 0) + (parts.length - 1);
+  const unit = line.w / Math.max(1, total);
+  let x = line.x;
+  return parts.map((text) => {
+    const word = { text, x, y: line.y, w: unit * text.length, h: line.h };
+    x += unit * (text.length + 1);
+    return word;
+  });
+}
+
+/** 콘텐츠 스크립트에 주는 값: 글자 없이 줄·단어 상자 위치(마우스 판단·상자 방식 선택용)와 토큰. */
 function publicResult(tabId, result) {
-  if (!result.lines.length) return { boxes: [], token: null };
+  if (!result.lines.length) return { boxes: [], words: [], token: null };
   return {
     boxes: result.lines.map((l) => ({ x: l.x, y: l.y, w: l.w, h: l.h })),
+    words: result.lines.map((l) => wordsOfLine(l).map((w) => ({ x: w.x, y: w.y, w: w.w, h: w.h }))),
     token: issueToken(tabId, result),
   };
+}
+
+const MAX_BOX_TOKENS = 100;
+
+/** 상자 방식 글자층: 토큰을 그 탭의 복사용으로 남겨 둡니다(글자는 내보내지 않음). */
+function keepForBoxMode(token, tabId) {
+  const entry = typeof token === 'string' ? tokens.get(token) : null;
+  if (!entry || entry.tabId !== tabId || entry.boxMode || Date.now() - entry.created > TOKEN_TTL_MS) return false;
+  entry.boxMode = true;
+  const kept = [...tokens].filter(([, v]) => v.boxMode);
+  for (const [k] of kept.slice(0, Math.max(0, kept.length - MAX_BOX_TOKENS))) tokens.delete(k);
+  stats.layers++;
+  return true;
+}
+
+/** 상자 방식 선택 범위([줄, 단어] ~ [줄, 단어])의 글자. */
+function rangeText(lines, from, to) {
+  const ok = (p) => Array.isArray(p) && p.length === 2 && p.every(Number.isInteger);
+  if (!ok(from) || !ok(to) || from[0] < 0 || to[0] >= lines.length || from[0] > to[0]) return null;
+  const out = [];
+  for (let li = from[0]; li <= to[0]; li++) {
+    const words = wordsOfLine(lines[li]).map((w) => w.text);
+    const a = li === from[0] ? from[1] : 0;
+    const b = li === to[0] ? to[1] : words.length - 1;
+    if (a < 0 || b >= words.length || a > b) return null;
+    out.push(words.slice(a, b + 1).join(' '));
+  }
+  return out.join('\n');
+}
+
+/** 클립보드에 씁니다. 서비스 워커에는 클립보드 API가 없어 offscreen 문서를 거칩니다. */
+async function writeClipboard(text) {
+  const url = chrome.runtime.getURL('offscreen.html');
+  const existing = await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'], documentUrls: [url] });
+  if (!existing.length) {
+    await chrome.offscreen.createDocument({ url, reasons: ['CLIPBOARD'], justification: '사용자가 선택한 이미지 속 글자를 복사' });
+  }
+  const res = await chrome.runtime.sendMessage({ type: 'offscreen-copy', text });
+  if (!res || !res.ok) throw new Error('클립보드에 쓰지 못했습니다');
 }
 
 function takeToken(token, tabId) {
@@ -629,6 +683,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return false;
     }
     layerMeet(msg.nonce, 'hello', { tabId: sender.tab.id, respond: sendResponse });
+    return true;
+  }
+  if (msg.type === 'layer-fallback' || msg.type === 'copy-range') {
+    const EXT_ORIGIN = new URL(LAYER_URL).origin;
+    const senderOrigin = sender.origin || originOf(sender.url);
+    const fromContentScript = sender.id === chrome.runtime.id && !!sender.tab && typeof senderOrigin === 'string'
+      && senderOrigin !== EXT_ORIGIN && !senderOrigin.startsWith('chrome-extension:');
+    if (!fromContentScript || typeof msg.token !== 'string') {
+      sendResponse({ ok: false });
+      return false;
+    }
+    if (msg.type === 'layer-fallback') {
+      sendResponse({ ok: keepForBoxMode(msg.token, sender.tab.id) });
+      return false;
+    }
+    const entry = tokens.get(msg.token);
+    const text = entry && entry.boxMode && entry.tabId === sender.tab.id ? rangeText(entry.lines, msg.from, msg.to) : null;
+    if (!text) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    writeClipboard(text).then(() => sendResponse({ ok: true }), () => sendResponse({ ok: false }));
     return true;
   }
   if (msg.type === 'layer-bind') {
