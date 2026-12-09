@@ -27,7 +27,7 @@ macOS의 Live Text처럼 동작하며, 글자 인식(OCR)은 이 컴퓨터 안�
 
 ### 설치 (Windows) — 실험적
 
-Windows용 도우미는 실험적입니다. 도우미 자가 시험(`windows\test.ps1`)과 설치·삭제는 GitHub Actions의 `windows-latest`에서 통과했습니다(영어 OCR만, 한국어 OCR 언어는 runner에 설치되지 않아 건너뜀). 실제 Windows 브라우저에서 확장과 함께 쓰는 것은 아직 확인하지 않았습니다. [windows/README.md](windows/README.md)를 보세요(`windows\install.ps1`).
+Windows용 도우미는 실험적입니다. 도우미 자가 시험(`windows\test.ps1`)은 한국어·영어 OCR 언어가 설치된 Windows 11 PC에서 한글·한영 혼합 항목까지 통과했고, GitHub Actions의 `windows-latest`에서도 설치·삭제와 함께 통과했습니다(runner에는 한국어 OCR 언어가 없어 영어만). 실제 Windows 브라우저에서 확장과 함께 쓰는 것은 아직 확인하지 않았습니다. [windows/README.md](windows/README.md)를 보세요(`windows\install.ps1`).
 
 ## 사용법
 
