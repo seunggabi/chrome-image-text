@@ -3,8 +3,9 @@
 //   부모에게 알리면, 이 프레임을 만든 콘텐츠 스크립트가 그 nonce와 자기 토큰을 서비스 워커에 넘겨 묶습니다. 서비스 워커는
 //   인사를 보낸 바로 이 프레임에만 글자로 답합니다. 주소에는 비밀이 없고, 부모(페이지)가 보내는 postMessage는 받지 않습니다.
 // - 페이지는 다른 출처인 이 문서의 글자·선택을 읽을 수 없습니다. 복사(Cmd+C)도 이 문서 안에서 일어납니다.
-// - 부모에게는 비밀이 아닌 신호만 보냅니다: 준비됨(itx-layer-ready), 이 프레임 위의 마우스 위치(itx-move), 실패(itx-layer-error).
-//   글자 위인지는 부모(콘텐츠 스크립트)가 줄 상자 위치로 판단해 이 프레임이 마우스를 받을지 정합니다.
+// - 부모에게는 비밀이 아닌 신호만 보냅니다: 인사(itx-hello, nonce), 준비됨(itx-layer-ready), 누름·뗌(itx-press),
+//   실패(itx-layer-error). 이 프레임이 마우스를 받는 영역은 부모(콘텐츠 스크립트)가 줄 상자 위치로 정한 clip-path이고,
+//   여기서 누른 동안에는 부모가 clip-path를 풀어 줄 끝 너머로 끌어도 이 프레임이 계속 받습니다.
 // - PDF.js 텍스트 레이어처럼 줄 상자 높이로 글자 크기를 정하고 scaleX로 너비를 맞추며, 줄 끝에 <br>을 넣어
 //   복사 결과가 줄 단위로 나뉘게 합니다.
 
@@ -15,12 +16,7 @@
   let measureCtx = null;
 
   function tell(type, extra) {
-    // t: 보낸 시각. 부모는 더 나중 시각의 판단이 이미 있으면 늦게 도착한 신호를 무시합니다.
-    if (window.parent !== window) window.parent.postMessage({ type, t: Date.now(), ...extra }, '*');
-  }
-
-  function reportMove(e, pressed) {
-    tell('itx-move', { x: e.clientX, y: e.clientY, pressed });
+    if (window.parent !== window) window.parent.postMessage({ type, ...extra }, '*');
   }
 
   /** host가 단어별 상자를 주지 않았으면 줄 상자를 글자 수 비율로 나눕니다. */
@@ -96,17 +92,15 @@
     }
   }
 
-  // 마우스 위치를 부모에게 알려, 글자 밖이면 이 프레임이 마우스를 받지 않게 합니다(이미지·링크 클릭, 우클릭이 원래대로).
+  // 드래그 중에는 크기가 바뀌어도 다시 그리지 않습니다(선택이 풀리지 않게).
   document.addEventListener('mousedown', (e) => {
-    if (e.button === 0) dragging = true;
-    reportMove(e, true);
+    if (e.button !== 0) return;
+    dragging = true;
+    tell('itx-press', { pressed: true });
   }, true);
-  document.addEventListener('mousemove', (e) => {
-    reportMove(e, dragging || e.buttons !== 0);
-  }, true);
-  document.addEventListener('mouseup', (e) => {
+  document.addEventListener('mouseup', () => {
     dragging = false;
-    reportMove(e, false);
+    tell('itx-press', { pressed: false });
   }, true);
   // 이미지처럼 끌어 옮겨지지 않게
   document.addEventListener('dragstart', (e) => e.preventDefault(), true);

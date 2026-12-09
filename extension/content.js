@@ -7,12 +7,15 @@
 //   인사하고 그 nonce를 알려 오면(e.source가 우리 프레임인지 확인), 이 스크립트가 nonce와 토큰을 서비스 워커에 넘기고,
 //   서비스 워커는 인사를 보낸 그 프레임에만 글자를 줍니다. 글자층은 다른 출처의 문서라 페이지 스크립트가 글자·선택을
 //   읽을 수 없습니다. 페이지는 글자층의 생성·실패 여부, 줄 상자 위치, nonce는 알 수 있습니다.
-// - sandbox 문서(출처 opaque)나 글자층 프레임이 인사하지 않는 경우에는 글자 없는 상자 방식(addBoxEntry)을 씁니다.
-//   선택은 줄·단어 상자로 그리고, 복사는 선택 범위만 서비스 워커에 보내 서비스 워커가 클립보드에 씁니다.
+// - sandbox 문서(출처 opaque)에서는 글자 없는 상자 방식(addBoxEntry)을 씁니다. 선택은 줄·단어 상자로 그리고(단어 상자는
+//   host가 준 것만, 없으면 줄 단위), 그 상자들은 닫힌 shadow root 안에 둡니다. 복사는 선택 범위만 서비스 워커에 보내
+//   서비스 워커가 클립보드에 씁니다. entry를 없애면 서비스 워커의 토큰도 지웁니다.
 // - 화면 캡처 검사(겹친 프레임, 검사 구간의 DOM 변화)는 예외가 나면 "바뀜/겹침"으로 처리합니다. MutationObserver는
 //   shadow root 안의 변화를 보지 못하므로 재검사 때 shadow root까지 전수 조사로 보완합니다.
-// - 글자층은 평소 마우스를 받지 않고(pointer-events: none), 마우스가 줄 상자 위에 올 때만 받습니다.
-//   그래서 글자가 없는 곳의 클릭·우클릭은 원래대로 이미지·링크에 갑니다.
+// - 글자층 프레임은 줄 상자(약간의 여유 포함)만 남기는 clip-path를 갖고, 준비된 뒤에는 늘 마우스를 받습니다.
+//   clip-path 밖은 프레임이 마우스를 받지 않으므로 글자가 없는 곳의 클릭·우클릭은 원래대로 이미지·링크에 갑니다.
+//   마우스 위치에 따라 pointer-events를 바꾸지 않으므로, 글자 위에 도착하자마자 눌러도 글자층이 받습니다.
+//   글자층 안에서 누른 동안(itx-press)에는 clip-path를 풀어, 줄 끝 너머로 끌어도 선택이 이어지게 합니다.
 // - 글자층은 <img>를 감싸지 않고 <html> 바로 아래 컨테이너(#__itx_root)에 두며, 스크롤·리사이즈·이미지 크기 변화와
 //   object-fit에 맞춰 위치를 다시 잡습니다.
 
@@ -28,8 +31,7 @@
   // sandbox 문서(CSP sandbox, sandbox iframe)는 출처가 opaque("null")입니다.
   const SANDBOXED = self.origin === 'null';
   const MAX_LAYERS = 40;
-  // 줄 상자 판정 여유(px). 마우스가 글자에 닿기 조금 전에 글자층이 마우스를 받게 해 두어,
-  // 프레임 전환이 화면에 반영되기 전에 누르는 경우를 줄입니다.
+  // 글자층이 마우스를 받는 영역(clip-path)을 줄 상자보다 이만큼(px) 넓힙니다(글자 첫머리에서 드래그를 시작하기 쉽게).
   const BOX_PAD = 12;
   const FULL = { x: 0, y: 0, w: 1, h: 1 };
   const LAYER_URL = chrome.runtime.getURL('layer.html');
@@ -51,7 +53,7 @@
 
   let enabled = true;
   let root = null;
-  const entries = new Map(); // 대상 요소 -> { el, frame, boxes, frac, ready, active, w, h }
+  const entries = new Map(); // 대상 요소 -> { el, frame, boxes, frac, token, ready, w, h, ... }
   const inflight = new Set();
   const pendingChecks = new Map(); // 캡처 재확인 id -> { el, rect, base }
   const frameEntries = new WeakMap(); // 우리가 만든 글자층 프레임 -> entry
@@ -110,6 +112,8 @@
     clearTimeout(entry.readyTimer);
     clearTimeout(entry.helloTimer);
     if (boxDrag === entry) boxDrag = null;
+    if (pressedEntry === entry) pressedEntry = null;
+    if (entry.boxMode && entry.token) send({ type: 'layer-release', token: entry.token });
     if (entry.srcObserver) entry.srcObserver.disconnect();
     entry.frame.remove();
     entries.delete(el);
@@ -386,13 +390,33 @@
     for (const [k, v] of Object.entries(styles)) el.style.setProperty(k, v, 'important');
   }
 
-  /** 글자층이 마우스를 받을지 정합니다. t는 판단 근거가 된 마우스 위치의 시각(늦게 도착한 판단은 무시). */
-  function setActive(entry, on, t = Date.now()) {
-    if (t < (entry.decidedAt || 0)) return;
-    entry.decidedAt = t;
-    if (entry.active === on) return;
-    entry.active = on;
-    entry.frame.style.setProperty('pointer-events', on ? 'auto' : 'none', 'important');
+  /**
+   * 글자층 프레임 중 마우스를 받을 영역: 줄 상자(BOX_PAD 여유)들의 합집합(프레임 안 px 좌표의 path).
+   * 브라우저는 clip-path 밖의 점을 이 프레임에 보내지 않으므로, 글자가 없는 곳은 아래의 이미지·링크가 받습니다.
+   */
+  function lineClip(boxes, w, h) {
+    const n = (v) => v.toFixed(1);
+    const d = boxes.map((r) => {
+      const x1 = Math.max(0, r.x * w - BOX_PAD);
+      const y1 = Math.max(0, r.y * h - BOX_PAD);
+      const x2 = Math.min(w, (r.x + r.w) * w + BOX_PAD);
+      const y2 = Math.min(h, (r.y + r.h) * h + BOX_PAD);
+      return `M${n(x1)} ${n(y1)}H${n(x2)}V${n(y2)}H${n(x1)}Z`;
+    }).join('');
+    return d ? `path('${d}')` : 'inset(50%)';
+  }
+
+  let pressedEntry = null; // 글자층 안에서 마우스를 누르고 있는 entry(그동안 clip-path를 풂)
+
+  function applyClip(entry) {
+    entry.frame.style.setProperty('clip-path', pressedEntry === entry ? 'none' : lineClip(entry.boxes, entry.w, entry.h), 'important');
+  }
+
+  function setPressed(entry, on) {
+    const prev = pressedEntry;
+    pressedEntry = on ? entry : (pressedEntry === entry ? null : pressedEntry);
+    if (prev && prev !== pressedEntry) applyClip(prev);
+    if (pressedEntry) applyClip(pressedEntry);
   }
 
   function addEntry(el, result, frac) {
@@ -427,7 +451,7 @@
       visibility: 'visible',
       transform: 'none',
     });
-    const entry = { el, frame, boxes: result.boxes, frac, token: result.token, ready: false, active: false, w: 0, h: 0, readyTimer: 0, loads: 0 };
+    const entry = { el, frame, boxes: result.boxes, frac, token: result.token, ready: false, w: 0, h: 0, readyTimer: 0, loads: 0 };
     entries.set(el, entry);
     frameEntries.set(frame, entry);
     // 글자층 프레임은 스스로 다른 곳으로 이동하지 않습니다. 처음 이후의 load나 src 변경은 페이지가 건드린 것이므로 버립니다.
@@ -455,10 +479,12 @@
   // ---------------------------------------------------------------------------
   // 상자 방식 글자층(대체 경로): 프레임을 쓸 수 없는 문서용. 글자 없이 줄·단어 상자만으로 선택을 그리고,
   // 복사할 때는 선택 범위(줄·단어 번호)만 서비스 워커에 보내 서비스 워커가 클립보드에 씁니다.
-  // 글자는 이 스크립트에도, 페이지 문서에도 들어오지 않습니다.
+  // 글자는 이 스크립트에도, 페이지 문서에도 들어오지 않습니다. hit 영역·하이라이트는 닫힌 shadow root 안에 둡니다
+  // (페이지 스크립트가 DOM으로 바로 찾지 못하게 하는 노출 축소일 뿐, 화면 위치는 elementFromPoint 등으로 알 수 있음).
 
   const SELECT_COLOR = 'rgba(0, 110, 255, 0.35)';
   let boxDrag = null; // 드래그 중인 상자 방식 entry
+  const boxHosts = new WeakMap(); // 상자 방식 shadow host -> entry (닫힌 shadow root 밖에서는 이벤트 대상이 host로 보임)
 
   function pct(v) {
     return `${(v * 100).toFixed(4)}%`;
@@ -469,19 +495,20 @@
     if (!result.token || words.length !== result.boxes.length) return;
     const node = document.createElement('div');
     setImportant(node, { position: 'absolute', margin: '0', padding: '0', border: '0', 'pointer-events': 'none', 'z-index': '2147483646', display: 'block' });
+    const shadow = node.attachShadow({ mode: 'closed' });
     const hl = document.createElement('div');
     setImportant(hl, { position: 'absolute', left: '0', top: '0', width: '100%', height: '100%', 'pointer-events': 'none' });
-    node.appendChild(hl);
-    const entry = { el, frame: node, boxMode: true, hl, boxes: result.boxes, words, frac, token: result.token, sel: null, ready: false, active: false };
+    shadow.appendChild(hl);
+    const entry = { el, frame: node, boxMode: true, hl, boxes: result.boxes, words, frac, token: result.token, sel: null, ready: false };
     result.boxes.forEach((b) => {
       const hit = document.createElement('div');
       setImportant(hit, {
         position: 'absolute', left: pct(b.x), top: pct(b.y), width: pct(b.w), height: pct(b.h),
         cursor: 'text', 'pointer-events': 'auto', background: 'transparent', margin: '0', padding: '0', border: '0',
       });
-      hit.__itxEntry = entry;
-      node.appendChild(hit);
+      shadow.appendChild(hit);
     });
+    boxHosts.set(node, entry);
     entries.set(el, entry);
     ensureRoot().appendChild(node);
     resizeObserver.observe(el);
@@ -547,7 +574,7 @@
 
   window.addEventListener('mousedown', (e) => {
     if (!e.isTrusted || e.button !== 0) return;
-    const entry = e.target && e.target.__itxEntry;
+    const entry = boxHosts.get(e.target);
     clearBoxSelections(entry);
     if (!entry || !entry.ready || entries.get(entry.el) !== entry) return;
     e.preventDefault(); // 페이지 글자 선택·이미지 끌기 대신 글자층 선택
@@ -558,7 +585,10 @@
   }, true);
 
   window.addEventListener('mouseup', (e) => {
-    if (e.isTrusted) boxDrag = null;
+    if (!e.isTrusted) return;
+    boxDrag = null;
+    // 글자층 밖에서 뗀 경우(뗌 신호가 오지 않음)에도 clip-path를 되돌립니다.
+    if (pressedEntry) setPressed(pressedEntry, false);
   }, true);
 
   window.addEventListener('keydown', (e) => {
@@ -568,7 +598,14 @@
       const [a, b] = orderedSel(entry.sel);
       e.preventDefault();
       e.stopImmediatePropagation();
-      send({ type: 'copy-range', token: entry.token, from: a, to: b });
+      send({ type: 'copy-range', token: entry.token, from: a, to: b }).then((res) => {
+        // 토큰 수명이 지났거나 서비스 워커가 다시 시작되어 토큰이 없으면 이 entry를 없애, 다음에 마우스를 올리면 새로 만듭니다.
+        if (!res.ok && entries.get(entry.el) === entry) {
+          entry.token = null;
+          removeEntry(entry.el);
+          if (hoverTarget === entry.el) hoverTarget = null;
+        }
+      });
       return;
     }
   }, true);
@@ -596,6 +633,11 @@
       width: `${box.width}px`,
       height: `${box.height}px`,
     });
+    if (!entry.boxMode && (entry.w !== box.width || entry.h !== box.height)) {
+      entry.w = box.width;
+      entry.h = box.height;
+      applyClip(entry);
+    }
   }
 
   // 글자층 프레임이 보내는 신호(비밀 아님). 우리 프레임에서 온 것만 받습니다.
@@ -614,27 +656,16 @@
       } else if (e.data.type === 'itx-layer-ready') {
         entry.ready = true;
         clearTimeout(entry.readyTimer);
-      } else if (e.data.type === 'itx-move' && Number.isFinite(e.data.x) && Number.isFinite(e.data.y) && Number.isFinite(e.data.t)) {
-        // 프레임 안 좌표 → 뷰포트 좌표. 누르고 있는 동안(드래그)은 계속 받게 둡니다.
-        const b = entry.box;
-        if (b) setActive(entry, e.data.pressed === true || overText(entry, b.left + e.data.x, b.top + e.data.y), e.data.t);
+        // 이제부터 clip-path(줄 상자) 안에서는 늘 글자층이 마우스를 받습니다.
+        entry.frame.style.setProperty('pointer-events', 'auto', 'important');
+      } else if (e.data.type === 'itx-press') {
+        setPressed(entry, e.data.pressed === true);
       } else if (e.data.type === 'itx-layer-error') {
         failLayer(entry);
       }
       return;
     }
   });
-
-  /** 뷰포트 좌표가 그 글자층의 줄 상자 위인지. */
-  function overText(entry, x, y) {
-    const b = entry.box;
-    if (!b || x < b.left || y < b.top || x > b.left + b.width || y > b.top + b.height) return false;
-    const fx = (x - b.left) / b.width;
-    const fy = (y - b.top) / b.height;
-    const padX = BOX_PAD / b.width;
-    const padY = BOX_PAD / b.height;
-    return entry.boxes.some((r) => fx >= r.x - padX && fx <= r.x + r.w + padX && fy >= r.y - padY && fy <= r.y + r.h + padY);
-  }
 
   // ---------------------------------------------------------------------------
   // 위치 유지
@@ -660,7 +691,7 @@
   }, true);
 
   // ---------------------------------------------------------------------------
-  // 마우스: 글자 위에서만 글자층이 마우스를 받게 하고, 이미지에 머물면 OCR
+  // 마우스: 이미지에 머물면 OCR, 상자 방식 드래그
 
   let hoverTarget = null;
   let hoverTimer = 0;
@@ -684,14 +715,11 @@
 
   window.addEventListener('mousemove', (e) => {
     if (!e.isTrusted) return; // 페이지가 만든 가짜 이벤트는 무시
-    // 글자 위에서는 즉시 글자층이 마우스를 받게(I-beam 커서, 드래그 선택)
-    for (const entry of entries.values()) {
-      if (entry.boxMode) {
-        if (boxDrag === entry && e.buttons & 1 && entry.box) {
-          entry.sel.b = wordAt(entry, e.clientX, e.clientY);
-          drawSelection(entry);
-        }
-      } else if (entry.ready) setActive(entry, e.buttons === 0 && overText(entry, e.clientX, e.clientY));
+    if (pressedEntry && e.buttons === 0) setPressed(pressedEntry, false); // 뗌 신호를 놓친 경우
+    const entry = boxDrag;
+    if (entry && e.buttons & 1 && entry.box) {
+      entry.sel.b = wordAt(entry, e.clientX, e.clientY);
+      drawSelection(entry);
     }
     // OCR 대상 판단은 너무 자주 하지 않되, 마지막 위치는 반드시 처리합니다(마우스가 멈춘 곳이 기준).
     pendingMove = { target: e.target, clientX: e.clientX, clientY: e.clientY };

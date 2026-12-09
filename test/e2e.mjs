@@ -123,6 +123,10 @@ const PAGES = {
   // 엄격한 CSP(프레임 금지) 페이지
   csp: img(`${IMG_ORIGIN}/ko.png?csp`),
   link: `<a href="/navigated">${img(`${IMG_ORIGIN}/ko.png?link`)}</a>`,
+  // GitHub PR 본문처럼 링크로 감싼 이미지에서 글자 위에 도착하자마자 누르기
+  linkquick: `<a href="/navigated">${img(`${IMG_ORIGIN}/ko.png?linkquick`)}</a>`,
+  // 어두운 테마 페이지(메타 color-scheme: light dark, 브라우저 dark 선호는 시험에서 흉내 냄)
+  dark: img(`${IMG_ORIGIN}/ko.png?dark`),
   noselect: `<style>* { -webkit-user-select: none !important; user-select: none !important; }</style>
     <script>
       document.addEventListener('selectstart', (e) => e.preventDefault());
@@ -206,6 +210,10 @@ const PAGES = {
   // CSP sandbox 페이지(스크립트 금지) / sandbox allow-scripts(출처 opaque)
   sbxpage: img(`${IMG_ORIGIN}/ko.png?sbxpage`),
   sbxscripts: img(`${IMG_ORIGIN}/ko.png?sbxscripts`),
+  // 상자 방식 시험용 sandbox 페이지(단어 상자 없음 / 정리 / 토큰 수명)
+  sbxnowords: img(`${IMG_ORIGIN}/ko.png?sbxnowords`),
+  sbxrelease: img(`${IMG_ORIGIN}/ko.png?sbxrelease`),
+  sbxttl: img(`${IMG_ORIGIN}/ko.png?sbxttl`),
   // 글자층 프레임 주소를 보고 같은 주소로 자기 프레임을 띄움(경합), remove면 진짜 프레임도 없앰
   steal: `${img(`${IMG_ORIGIN}/ko.png?steal`)}
     <script>
@@ -251,9 +259,11 @@ const pageServer = await listen((req, res) => {
       ? { 'Content-Security-Policy': "default-src 'none'; img-src *; frame-src 'none'; child-src 'none'; style-src 'unsafe-inline'" }
       : name === 'sbxpage' ? { 'Content-Security-Policy': 'sandbox' }
         : name === 'sbxscripts' ? { 'Content-Security-Policy': 'sandbox allow-scripts' }
-          : {};
+          : name.startsWith('sbx') ? { 'Content-Security-Policy': 'sandbox' }
+            : {};
+    const head = name === 'dark' ? '<meta name="color-scheme" content="light dark">' : '';
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...csp });
-    res.end(`<!doctype html><meta charset="utf-8"><title>${name}</title><body style="margin: 20px">${PAGES[name]}${DECOR}</body>`);
+    res.end(`<!doctype html><meta charset="utf-8">${head}<title>${name}</title><body style="margin: 20px">${PAGES[name]}${DECOR}</body>`);
   } else if (name === 'navigated') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end('<!doctype html><title>navigated</title>링크로 이동했습니다');
@@ -577,6 +587,45 @@ async function writeClipboard(text) {
   await p.close();
 }
 
+/** sandbox 문서를 열고 이미지 위에 마우스를 올려 상자 방식 글자층이 준비될 때까지 기다립니다. */
+async function openSandbox(url) {
+  const page = await context.newPage();
+  await page.goto(url);
+  await page.waitForFunction(() => { const e = document.querySelector('img'); return e && e.complete && e.naturalWidth; });
+  await page.evaluate(() => { document.querySelector('img').id = 'target'; });
+  const before = await stats();
+  const p = await imagePoint(page, GLYPHS.blank.x, GLYPHS.blank.y);
+  await page.mouse.move(p.x + 200, p.y + 300);
+  await page.mouse.move(p.x, p.y, { steps: 30 });
+  const started = Date.now();
+  let ready = false;
+  while (Date.now() - started < 15000 && !ready) {
+    ready = (await stats()).layers > before.layers;
+    if (!ready) await page.waitForTimeout(100);
+  }
+  return { page, ready, before };
+}
+
+/** sandbox 문서에서 드래그한 뒤 Cmd+C. Playwright의 mouse.down→move는 (확장이 없어도) sandbox 탭을 닫아 버리므로 CDP 마우스 이벤트를 직접 보냅니다. */
+async function sandboxDragCopy(page, from, to) {
+  const a = await imagePoint(page, from[0], from[1]);
+  const b = await imagePoint(page, to[0], to[1]);
+  const cdp = await context.newCDPSession(page);
+  const ev = (type, x, y, buttons) => cdp.send('Input.dispatchMouseEvent', { type, x, y, button: buttons || type !== 'mouseMoved' ? 'left' : 'none', buttons, clickCount: 1 });
+  await ev('mouseMoved', a.x + 6, a.y, 0);
+  await ev('mouseMoved', a.x, a.y, 0);
+  await page.waitForTimeout(150);
+  await ev('mousePressed', a.x, a.y, 1);
+  for (let i = 1; i <= 16; i++) await ev('mouseMoved', a.x + ((b.x - a.x) * i) / 16, a.y + ((b.y - a.y) * i) / 16, 1);
+  await ev('mouseReleased', b.x, b.y, 0);
+  await cdp.detach();
+  await page.keyboard.press('ControlOrMeta+c');
+  await page.waitForTimeout(800);
+}
+
+/** 서비스 워커에 남아 있는 상자 방식 토큰 수. */
+const boxTokenCount = () => worker.evaluate(() => [...tokens.values()].filter((v) => v.boxMode).length);
+
 async function sandboxCases() {
   for (const [label, url] of [
     ['sandbox 이미지 문서(이미지를 직접 연 탭)', `${IMG_ORIGIN}/sbx.png`],
@@ -584,37 +633,11 @@ async function sandboxCases() {
     ['sandbox allow-scripts 페이지(출처 opaque)', `${PAGE_ORIGIN}/sbxscripts`],
   ]) {
     await writeClipboard('(비어 있음)');
-    const page = await context.newPage();
-    await page.goto(url);
-    await page.waitForFunction(() => { const e = document.querySelector('img'); return e && e.complete && e.naturalWidth; });
-    await page.evaluate(() => { document.querySelector('img').id = 'target'; });
-    const before = await stats();
-    const p = await imagePoint(page, GLYPHS.blank.x, GLYPHS.blank.y);
-    await page.mouse.move(p.x + 200, p.y + 300);
-    await page.mouse.move(p.x, p.y, { steps: 30 });
-    const started = Date.now();
-    let ready = false;
-    while (Date.now() - started < 15000 && !ready) {
-      ready = (await stats()).layers > before.layers;
-      if (!ready) await page.waitForTimeout(100);
-    }
+    const { page, ready, before } = await openSandbox(url);
     record(`[sandbox] ${label}: 글자층 준비`, ready, JSON.stringify({ before, after: await stats() }));
     if (ready) {
       await page.waitForTimeout(1500);
-      const a = await imagePoint(page, MULTI[0][0], MULTI[0][1]);
-      const b = await imagePoint(page, MULTI[1][0], MULTI[1][1]);
-      // sandbox 문서에서 Playwright의 mouse.down→move는 (확장이 없어도) 탭을 닫아 버리므로 CDP 마우스 이벤트를 직접 보냅니다.
-      const cdp = await context.newCDPSession(page);
-      const ev = (type, x, y, buttons) => cdp.send('Input.dispatchMouseEvent', { type, x, y, button: buttons || type !== 'mouseMoved' ? 'left' : 'none', buttons, clickCount: 1 });
-      await ev('mouseMoved', a.x + 6, a.y, 0);
-      await ev('mouseMoved', a.x, a.y, 0);
-      await page.waitForTimeout(150);
-      await ev('mousePressed', a.x, a.y, 1);
-      for (let i = 1; i <= 16; i++) await ev('mouseMoved', a.x + ((b.x - a.x) * i) / 16, a.y + ((b.y - a.y) * i) / 16, 1);
-      await ev('mouseReleased', b.x, b.y, 0);
-      await cdp.detach();
-      await page.keyboard.press('ControlOrMeta+c');
-      await page.waitForTimeout(800);
+      await sandboxDragCopy(page, ...MULTI);
       // 페이지(이 문서)가 글자를 읽을 수 있는지
       const leak = await page.evaluate(() => {
         const sel = getSelection();
@@ -634,9 +657,208 @@ async function sandboxCases() {
       const clip = await readClipboard();
       checkCopy(`[sandbox] ${label}: 여러 줄 드래그 → Cmd+C`, { clipboard: clip, pageSelection: '' }, TWO_LINES);
       record(`[sandbox] ${label}: 페이지가 글자를 읽지 못함(find+modify, getSelection, DOM·속성 전수)`, !/드래그|Live|2026|가격/.test(leak), leak.slice(0, 160));
+      if (label.startsWith('sandbox HTML')) {
+        // 상자 방식 UI(hit 영역·하이라이트)는 닫힌 shadow root 안에 있어 페이지 DOM에서 보이지 않아야 함
+        const fromPage = await page.evaluate(() => {
+          const root = document.getElementById('__itx_root');
+          const els = root ? [...root.querySelectorAll('*')] : [];
+          return { hosts: els.length, visibleInside: els.filter((e) => e.children.length || e.shadowRoot).length };
+        });
+        const cdp = await context.newCDPSession(page);
+        const { root } = await cdp.send('DOM.getDocument', { depth: -1, pierce: true });
+        await cdp.detach();
+        let closed = 0;
+        let inside = 0;
+        const count = (n) => { inside++; (n.children || []).forEach(count); };
+        const walk = (n) => {
+          for (const sr of n.shadowRoots || []) if (sr.shadowRootType === 'closed') { closed++; (sr.children || []).forEach(count); }
+          (n.children || []).forEach(walk);
+        };
+        walk(root);
+        record('[sandbox] 상자 방식 hit 영역·하이라이트는 닫힌 shadow root 안(페이지 DOM에서 안 보임)',
+          fromPage.hosts > 0 && fromPage.visibleInside === 0 && closed > 0 && inside > 0, JSON.stringify({ fromPage, closedShadowRoots: closed, elementsInside: inside }));
+      }
     }
     await page.close();
   }
+  await boxModeCases();
+}
+
+/** 상자 방식의 정보 노출 줄이기: 단어 상자, 토큰 정리·수명. */
+async function boxModeCases() {
+  {
+    // host가 단어 상자를 주지 않으면 글자 수 비율로 상자를 만들지 않고 줄 단위로만 선택
+    const unit = await worker.evaluate(() => {
+      const r = publicResult(-1, { lines: [{ text: 'aa bbbbbbbb c', x: 0.1, y: 0.2, w: 0.5, h: 0.1 }] });
+      tokens.delete(r.token);
+      return r.words;
+    });
+    await worker.evaluate(() => {
+      globalThis.__origCallHost = callHost;
+      callHost = async (...args) => {
+        const r = await globalThis.__origCallHost(...args);
+        if (r && Array.isArray(r.lines)) for (const l of r.lines) delete l.words;
+        return r;
+      };
+    });
+    let clip = 'not-ready';
+    try {
+      await writeClipboard('(비어 있음)');
+      const { page, ready } = await openSandbox(`${PAGE_ORIGIN}/sbxnowords`);
+      if (ready) {
+        await page.waitForTimeout(1500);
+        await sandboxDragCopy(page, ...PARTIAL);
+        clip = await readClipboard();
+      }
+      await page.close();
+    } finally {
+      await worker.evaluate(() => { callHost = globalThis.__origCallHost; });
+    }
+    const oneBox = JSON.stringify(unit) === JSON.stringify([[{ x: 0.1, y: 0.2, w: 0.5, h: 0.1 }]]);
+    record('[sandbox] 단어 상자가 없으면 글자 수로 상자를 만들지 않고 줄 단위로 선택·복사', oneBox && clip === LINE2,
+      `콘텐츠 스크립트에 주는 단어 상자 ${JSON.stringify(unit)} | 한 줄 일부 드래그 후 클립보드 ${JSON.stringify(clip)} (기대 ${JSON.stringify(LINE2)})`);
+  }
+  {
+    // 이미지가 사라져 상자 방식 entry가 제거되면 서비스 워커의 토큰도 지움
+    const { page, ready } = await openSandbox(`${PAGE_ORIGIN}/sbxrelease`);
+    await page.waitForTimeout(500);
+    const before = await boxTokenCount();
+    await page.evaluate(() => document.querySelector('img').remove());
+    await page.waitForTimeout(2000);
+    const after = await boxTokenCount();
+    record('[sandbox] 상자 방식 entry가 제거되면 서비스 워커의 토큰도 지움', ready && after === before - 1, JSON.stringify({ ready, before, after }));
+    await page.close();
+  }
+  {
+    // 오래 쓰지 않은 상자 방식 토큰은 복사에 쓰이지 않고 지워짐 → 다시 마우스를 올리면 새로 만들어 복사됨
+    await writeClipboard('(비어 있음)');
+    const { page, ready } = await openSandbox(`${PAGE_ORIGIN}/sbxttl`);
+    await page.waitForTimeout(1500);
+    const aged = await worker.evaluate(() => {
+      const old = Date.now() - 24 * 60 * 60 * 1000;
+      const [key, v] = [...tokens].filter(([, t]) => t.boxMode).pop(); // 방금 만든 이 페이지의 토큰
+      v.created = old;
+      v.lastUsed = old;
+      return key;
+    });
+    const s0 = await stats();
+    await sandboxDragCopy(page, ...MULTI);
+    const expiredClip = await readClipboard();
+    const agedGone = await worker.evaluate((k) => !tokens.has(k), aged);
+    // 다시 올리면(또는 이미 올려 둔 상태면 바로) 새로 만들어짐
+    const p = await imagePoint(page, GLYPHS.blank.x, GLYPHS.blank.y);
+    await page.mouse.move(p.x + 200, p.y + 300, { steps: 5 });
+    await page.mouse.move(p.x, p.y, { steps: 30 });
+    let again = false;
+    for (let i = 0; i < 150 && !again; i++) {
+      again = (await stats()).layers > s0.layers;
+      if (!again) await page.waitForTimeout(100);
+    }
+    await page.waitForTimeout(1500);
+    await sandboxDragCopy(page, ...MULTI);
+    const clip = await readClipboard();
+    record('[sandbox] 수명이 지난 상자 방식 토큰은 복사에 쓰이지 않고 지워지며, 다시 올리면 새로 만들어 복사됨',
+      ready && expiredClip === '(비어 있음)' && agedGone && again && clip === TWO_LINES,
+      JSON.stringify({ ready, expiredClip, agedTokenDeleted: agedGone, rebuilt: again, clip }));
+    await page.close();
+  }
+}
+
+/** 링크로 감싼 이미지에서 글자 위에 도착하자마자(대기 없이) 누르고 끌어도 링크·이미지 끌기 대신 글자 선택이 되어야 함. */
+async function quickPressCase() {
+  const page = await openPage('linkquick');
+  if (!(await recognized(page, '<a> 안 이미지(바로 누르기)'))) {
+    await page.close();
+    return;
+  }
+  await page.waitForTimeout(500);
+  await page.evaluate(() => {
+    window.__drags = 0;
+    document.addEventListener('dragstart', () => { window.__drags++; }, true);
+  });
+  const start = page.url();
+  const clips = [];
+  for (let i = 0; i < 3 && page.url() === start; i++) {
+    await page.evaluate(() => navigator.clipboard.writeText('(비어 있음)')).catch(() => {});
+    const blank = await imagePoint(page, GLYPHS.blank.x, GLYPHS.blank.y);
+    const a = await imagePoint(page, MULTI[0][0], MULTI[0][1]);
+    const b = await imagePoint(page, MULTI[1][0], MULTI[1][1]);
+    // 이전 회차의 선택 위를 누르면 선택 끌기가 되므로 글자층 안 선택을 먼저 지웁니다(시험 판정용 접근).
+    const lf = layerFrame(page);
+    if (lf) await lf.evaluate(() => getSelection().removeAllRanges()).catch(() => {});
+    await page.mouse.move(blank.x, blank.y, { steps: 3 });
+    await page.waitForTimeout(400);
+    // 한 번에 글자 위로 옮기고, 응답을 기다리지 않고 바로 누른 뒤 끌어 놓습니다(사람이 빠르게 옮겨 누르는 경우).
+    const cdp = await context.newCDPSession(page);
+    const ev = (type, x, y, buttons) => cdp.send('Input.dispatchMouseEvent', { type, x, y, button: buttons || type !== 'mouseMoved' ? 'left' : 'none', buttons, clickCount: 1 });
+    await Promise.all([ev('mouseMoved', a.x, a.y, 0), ev('mousePressed', a.x, a.y, 1)]);
+    for (let k = 1; k <= 16; k++) await ev('mouseMoved', a.x + ((b.x - a.x) * k) / 16, a.y + ((b.y - a.y) * k) / 16, 1);
+    await ev('mouseReleased', b.x, b.y, 0);
+    await cdp.detach();
+    await page.keyboard.press('ControlOrMeta+c');
+    clips.push(await page.evaluate(() => navigator.clipboard.readText()).catch((e) => `ERR ${e.message}`));
+  }
+  const drags = await page.evaluate(() => window.__drags).catch(() => 'navigated');
+  record('<a> 안 이미지: 글자 위에 도착하자마자 눌러 끌어도 링크 끌기 대신 글자 선택(3회)',
+    clips.length === 3 && clips.every((c) => c === TWO_LINES) && drags === 0 && page.url() === start,
+    JSON.stringify({ clips, dragstart: drags, url: page.url() }));
+  await page.close();
+}
+
+/** 어두운 테마 페이지에서 글자층 프레임이 이미지를 가리지 않아야 함(불투명 배경 회귀). */
+async function darkCase() {
+  const page = await context.newPage();
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.goto(`${PAGE_ORIGIN}/dark`);
+  await page.waitForFunction(() => { const e = document.getElementById('target'); return e && e.complete && e.naturalWidth; });
+  const scheme = await page.evaluate(() => ({
+    prefersDark: matchMedia('(prefers-color-scheme: dark)').matches,
+    used: getComputedStyle(document.documentElement).colorScheme,
+  }));
+  const r = await page.evaluate(() => document.getElementById('target').getBoundingClientRect().toJSON());
+  const clip = { x: r.x, y: r.y, width: r.width, height: r.height };
+  await page.mouse.move(r.x + r.width + 100, r.y + r.height + 200);
+  await page.waitForTimeout(300);
+  const shotBefore = await page.screenshot({ clip });
+  const ok = await recognized(page, '[dark] 어두운 테마 페이지');
+  await page.mouse.move(r.x + r.width + 100, r.y + r.height + 200, { steps: 5 });
+  await page.waitForTimeout(500);
+  const covers = await page.evaluate(([x, y, w, h]) => [...document.querySelectorAll('#__itx_root iframe')].some((f) => {
+    const b = f.getBoundingClientRect();
+    return b.left <= x + 1 && b.top <= y + 1 && b.right >= x + w - 1 && b.bottom >= y + h - 1;
+  }), [r.x, r.y, r.width, r.height]);
+  const shotAfter = await page.screenshot({ clip });
+  // 두 스크린샷을 canvas로 풀어 픽셀을 비교: 원본에서 글자(어두운 픽셀)였던 곳이 그대로인지, 바뀐 픽셀이 거의 없는지
+  const diff = await page.evaluate(async ([a, b]) => {
+    const load = async (b64) => {
+      const im = new Image();
+      im.src = `data:image/png;base64,${b64}`;
+      await im.decode();
+      const c = document.createElement('canvas');
+      c.width = im.naturalWidth;
+      c.height = im.naturalHeight;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(im, 0, 0);
+      return ctx.getImageData(0, 0, c.width, c.height).data;
+    };
+    const [p, q] = [await load(a), await load(b)];
+    let changed = 0;
+    let ink = 0;
+    let inkLost = 0;
+    for (let i = 0; i < p.length; i += 4) {
+      const d = Math.max(Math.abs(p[i] - q[i]), Math.abs(p[i + 1] - q[i + 1]), Math.abs(p[i + 2] - q[i + 2]));
+      if (d > 24) changed++;
+      if (p[i] + p[i + 1] + p[i + 2] < 300) {
+        ink++;
+        if (d > 24) inkLost++;
+      }
+    }
+    return { pixels: p.length / 4, changed, ink, inkLost, sameSize: p.length === q.length };
+  }, [shotBefore.toString('base64'), shotAfter.toString('base64')]);
+  record('[dark] color-scheme dark 페이지에서 글자층 프레임이 이미지를 가리지 않음(스크린샷 픽셀 비교)',
+    ok && scheme.prefersDark && covers && diff.sameSize && diff.ink > 1000 && diff.changed / diff.pixels < 0.002 && diff.inkLost === 0,
+    JSON.stringify({ scheme, frameCoversImage: covers, ...diff }));
+  await page.close();
 }
 
 try {
@@ -727,6 +949,8 @@ try {
     }
     await page.close();
   }
+  await quickPressCase();
+  await darkCase();
   {
     const page = await openPage('noselect');
     if (await recognized(page, 'user-select:none + 선택/복사 차단 페이지')) {

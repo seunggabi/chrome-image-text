@@ -28,6 +28,11 @@ const HOST_IDLE_MS = 5 * 60 * 1000;
 const MAX_CONCURRENT = 2;
 const CACHE_LIMIT = 200;
 const TOKEN_TTL_MS = 60000;
+// 상자 방식 복사 토큰의 수명: 마지막으로 쓴(만든·복사한) 뒤 이만큼 쓰지 않으면 지웁니다. 글자층 토큰(TOKEN_TTL_MS)은
+// 만들자마자 한 번 쓰고 끝나지만, 상자 방식은 마우스를 올린 뒤 읽고 고르고 복사하기까지 수 분이 걸릴 수 있어 더 깁니다.
+// 도우미 연결을 끊는 시간(HOST_IDLE_MS)과 같게 둡니다. 그보다 길게 두어도 쉬는 서비스 워커는 브라우저가 끝낼 수 있어
+// 메모리의 토큰이 지켜진다고 볼 수 없습니다.
+const BOX_TOKEN_IDLE_MS = HOST_IDLE_MS;
 
 // 시험·진단용 기록. 확장 안에만 있으며 페이지에서는 읽을 수 없습니다.
 const stats = { url: 0, capture: 0, layers: 0, discarded: 0 };
@@ -486,34 +491,39 @@ function randomToken() {
   return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+function tokenExpired(v, now = Date.now()) {
+  return v.boxMode ? now - v.lastUsed > BOX_TOKEN_IDLE_MS : now - v.created > TOKEN_TTL_MS;
+}
+
+function sweepTokens() {
+  const now = Date.now();
+  for (const [k, v] of tokens) if (tokenExpired(v, now)) tokens.delete(k);
+}
+
 function issueToken(tabId, result) {
   const now = Date.now();
-  for (const [k, v] of tokens) if (!v.boxMode && now - v.created > TOKEN_TTL_MS) tokens.delete(k);
+  sweepTokens();
   const token = randomToken();
   tokens.set(token, { tabId, lines: result.lines, created: now });
   return token;
 }
 
-/** 줄의 단어(host가 단어 상자를 주지 않았으면 줄 상자를 글자 수 비율로 나눔). layer.js의 wordsOf와 같은 규칙. */
-function wordsOfLine(line) {
+/**
+ * 상자 방식의 선택 단위: host가 준 실제 단어 상자가 있으면 그것, 없으면 줄 전체 하나.
+ * 글자 수 비율로 단어 상자를 만들어 내보내면 페이지가 상자 크기로 단어 수·길이를 추정할 수 있으므로 만들지 않습니다.
+ * publicResult(상자)와 rangeText(글자)가 같은 규칙을 써야 번호가 맞습니다.
+ */
+function unitsOfLine(line) {
   if (Array.isArray(line.words) && line.words.length) return line.words;
-  const parts = line.text.trim().split(/\s+/);
-  const total = parts.reduce((n, p) => n + p.length, 0) + (parts.length - 1);
-  const unit = line.w / Math.max(1, total);
-  let x = line.x;
-  return parts.map((text) => {
-    const word = { text, x, y: line.y, w: unit * text.length, h: line.h };
-    x += unit * (text.length + 1);
-    return word;
-  });
+  return [{ text: line.text, x: line.x, y: line.y, w: line.w, h: line.h }];
 }
 
-/** 콘텐츠 스크립트에 주는 값: 글자 없이 줄·단어 상자 위치(마우스 판단·상자 방식 선택용)와 토큰. */
+/** 콘텐츠 스크립트에 주는 값: 글자 없이 줄·단어 상자 위치(clip-path·상자 방식 선택용)와 토큰. */
 function publicResult(tabId, result) {
   if (!result.lines.length) return { boxes: [], words: [], token: null };
   return {
     boxes: result.lines.map((l) => ({ x: l.x, y: l.y, w: l.w, h: l.h })),
-    words: result.lines.map((l) => wordsOfLine(l).map((w) => ({ x: w.x, y: w.y, w: w.w, h: w.h }))),
+    words: result.lines.map((l) => unitsOfLine(l).map((w) => ({ x: w.x, y: w.y, w: w.w, h: w.h }))),
     token: issueToken(tabId, result),
   };
 }
@@ -525,6 +535,7 @@ function keepForBoxMode(token, tabId) {
   const entry = typeof token === 'string' ? tokens.get(token) : null;
   if (!entry || entry.tabId !== tabId || entry.boxMode || Date.now() - entry.created > TOKEN_TTL_MS) return false;
   entry.boxMode = true;
+  entry.lastUsed = Date.now();
   const kept = [...tokens].filter(([, v]) => v.boxMode);
   for (const [k] of kept.slice(0, Math.max(0, kept.length - MAX_BOX_TOKENS))) tokens.delete(k);
   stats.layers++;
@@ -537,7 +548,7 @@ function rangeText(lines, from, to) {
   if (!ok(from) || !ok(to) || from[0] < 0 || to[0] >= lines.length || from[0] > to[0]) return null;
   const out = [];
   for (let li = from[0]; li <= to[0]; li++) {
-    const words = wordsOfLine(lines[li]).map((w) => w.text);
+    const words = unitsOfLine(lines[li]).map((w) => w.text);
     const a = li === from[0] ? from[1] : 0;
     const b = li === to[0] ? to[1] : words.length - 1;
     if (a < 0 || b >= words.length || a > b) return null;
@@ -685,7 +696,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     layerMeet(msg.nonce, 'hello', { tabId: sender.tab.id, respond: sendResponse });
     return true;
   }
-  if (msg.type === 'layer-fallback' || msg.type === 'copy-range') {
+  if (msg.type === 'layer-fallback' || msg.type === 'copy-range' || msg.type === 'layer-release') {
     const EXT_ORIGIN = new URL(LAYER_URL).origin;
     const senderOrigin = sender.origin || originOf(sender.url);
     const fromContentScript = sender.id === chrome.runtime.id && !!sender.tab && typeof senderOrigin === 'string'
@@ -694,16 +705,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: false });
       return false;
     }
+    sweepTokens();
     if (msg.type === 'layer-fallback') {
       sendResponse({ ok: keepForBoxMode(msg.token, sender.tab.id) });
       return false;
     }
     const entry = tokens.get(msg.token);
-    const text = entry && entry.boxMode && entry.tabId === sender.tab.id ? rangeText(entry.lines, msg.from, msg.to) : null;
+    const mine = !!entry && entry.boxMode && entry.tabId === sender.tab.id;
+    if (msg.type === 'layer-release') {
+      // 콘텐츠 스크립트가 상자 방식 entry를 없앰 → 토큰도 지움
+      if (mine) tokens.delete(msg.token);
+      sendResponse({ ok: mine });
+      return false;
+    }
+    const text = mine ? rangeText(entry.lines, msg.from, msg.to) : null;
     if (!text) {
       sendResponse({ ok: false });
       return false;
     }
+    entry.lastUsed = Date.now();
     writeClipboard(text).then(() => sendResponse({ ok: true }), () => sendResponse({ ok: false }));
     return true;
   }
