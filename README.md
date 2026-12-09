@@ -25,9 +25,9 @@ macOS의 Live Text처럼 동작하며, 글자 인식(OCR)은 이 컴퓨터 안�
 확장 ID는 `manifest.json`의 `key`로 고정되어 있어(`extension-id.txt`) 압축 해제 설치에서도 바뀌지 않습니다.
 제거는 `./uninstall.sh`.
 
-### 설치 (Windows) — 실험적, 미검증
+### 설치 (Windows) — 실험적
 
-Windows용 도우미는 실험적이며 실제 Windows에서 검증하지 않았습니다. [windows/README.md](windows/README.md)를 보세요(`windows\install.ps1`).
+Windows용 도우미는 실험적입니다. 도우미 자가 시험(`windows\test.ps1`)과 설치·삭제는 GitHub Actions의 `windows-latest`에서 통과했습니다(영어 OCR만, 한국어 OCR 언어는 runner에 설치되지 않아 건너뜀). 실제 Windows 브라우저에서 확장과 함께 쓰는 것은 아직 확인하지 않았습니다. [windows/README.md](windows/README.md)를 보세요(`windows\install.ps1`).
 
 ## 사용법
 
