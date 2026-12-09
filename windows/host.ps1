@@ -17,7 +17,10 @@ $HostVersion = '1.0.0'
 $MaxOutgoing = 1024 * 1024              # host -> 브라우저: 메시지 하나당 1 MB (Chrome 문서)
 $MaxIncoming = 64 * 1024 * 1024 + 1024  # 브라우저 -> host: 64 MiB (Chrome 문서) + 여유
 # 한글 OCR 결과가 글자 단위로 쪼개져 나올 때 붙일 간격 기준(줄 높이 대비 비율). 실제 띄어쓰기보다 좁아야 합니다.
-$CjkMergeGapRatio = 0.2
+# 측정값(맑은 고딕 56px): 단어 안 조각 간격 0.32, 실제 띄어쓰기 0.49 이상.
+$CjkMergeGapRatio = 0.4
+# 영문 단어를 영어 엔진 결과로 바꿀 때 두 box가 같은 단어라고 볼 최소 IoU
+$LatinMatchIoU = 0.5
 # PROTOCOL.md: PNG만 받고, 디코드 전에 헤더의 픽셀 크기를 확인해 한 변이 이 값을 넘으면 거부합니다.
 $MaxPixelEdge = 8192
 $PngSignature = [byte[]](0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
@@ -167,6 +170,7 @@ function Send-Response($Response) {
 
 $script:OcrReady = $false
 $script:Engine = $null
+$script:LatinEngine = $null
 $script:AsTaskGeneric = $null
 
 function Initialize-Ocr {
@@ -209,6 +213,16 @@ function Initialize-Ocr {
         Write-Log ('한국어 OCR 언어가 없어 {0} 엔진으로 대신합니다. 한글은 인식되지 않을 수 있습니다' -f $engine.RecognizerLanguage.LanguageTag)
     }
     $script:Engine = $engine
+
+    # 한국어 엔진은 영문 l/I를 자주 틀립니다(HelIO, lmage). 영어 엔진이 있으면 한글 없는 단어만 다시 읽습니다.
+    $script:LatinEngine = $null
+    if (-not $engine.RecognizerLanguage.LanguageTag.StartsWith('en')) {
+        $english = New-Object Windows.Globalization.Language('en-US')
+        if ([Windows.Media.Ocr.OcrEngine]::IsLanguageSupported($english)) {
+            $script:LatinEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($english)
+        }
+        if ($script:LatinEngine) { Write-Log ('영문 보조 엔진: {0}' -f $script:LatinEngine.RecognizerLanguage.LanguageTag) }
+    }
     $script:OcrReady = $true
 }
 
@@ -229,6 +243,29 @@ function Test-Cjk([char]$c) {
             ($n -ge 0x3130 -and $n -le 0x318F) -or  # 한글 호환 자모
             ($n -ge 0x3040 -and $n -le 0x30FF) -or  # 히라가나/가타카나
             ($n -ge 0x4E00 -and $n -le 0x9FFF))     # CJK 통합 한자
+}
+
+# 영문 글자가 있고 CJK 글자가 없는 단어
+function Test-LatinWord([string]$Text) {
+    if ($Text -cnotmatch '[A-Za-z]') { return $false }
+    foreach ($c in $Text.ToCharArray()) { if (Test-Cjk $c) { return $false } }
+    return $true
+}
+
+# 영어 엔진 단어 중 box가 $LatinMatchIoU 이상 겹치는 단어의 글자(공백 제거). 없으면 $null
+function Find-LatinText($Rect, [object[]]$LatinWords) {
+    $best = $null; $bestIoU = [double]$LatinMatchIoU
+    foreach ($lw in $LatinWords) {
+        $o = $lw.BoundingRect
+        $ix = [Math]::Min($Rect.X + $Rect.Width, $o.X + $o.Width) - [Math]::Max($Rect.X, $o.X)
+        $iy = [Math]::Min($Rect.Y + $Rect.Height, $o.Y + $o.Height) - [Math]::Max($Rect.Y, $o.Y)
+        if ($ix -le 0 -or $iy -le 0) { continue }
+        $inter = [double]$ix * $iy
+        $iou = $inter / ($Rect.Width * $Rect.Height + $o.Width * $o.Height - $inter)
+        if ($iou -ge $bestIoU) { $bestIoU = $iou; $best = ([string]$lw.Text) -replace '\s+', '' }
+    }
+    if ($best) { return $best }
+    return $null
 }
 
 function New-Box([double]$X, [double]$Y, [double]$W, [double]$H, [double]$ImgW, [double]$ImgH) {
@@ -311,6 +348,16 @@ function Invoke-Ocr([string]$Base64) {
 
     try {
         $result = Wait-WinRT ($script:Engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+        # 영문 단어가 있을 때만 영어 엔진을 한 번 더 돌립니다(한글만 있는 이미지는 시간이 늘지 않음).
+        $latinWords = @()
+        if ($script:LatinEngine) {
+            $needLatin = $false
+            foreach ($ocrLine in $result.Lines) { foreach ($word in $ocrLine.Words) { if (Test-LatinWord ([string]$word.Text)) { $needLatin = $true } } }
+            if ($needLatin) {
+                $latin = Wait-WinRT ($script:LatinEngine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+                $latinWords = @(foreach ($ocrLine in $latin.Lines) { foreach ($word in $ocrLine.Words) { $word } })
+            }
+        }
         # 좌표는 OCR이 실제로 본 비트맵(줄였을 수 있음) 크기로 정규화합니다.
         $bmpW = [double]$bitmap.PixelWidth
         $bmpH = [double]$bitmap.PixelHeight
@@ -328,6 +375,10 @@ function Invoke-Ocr([string]$Base64) {
             $t = $t -replace '\s+', ''
             if ($t.Length -eq 0) { continue }
             $r = $word.BoundingRect
+            if (Test-LatinWord $t) {
+                $better = Find-LatinText $r $latinWords
+                if ($better) { $t = $better }
+            }
             $tokens.Add(@{ text = $t; x0 = [double]$r.X; y0 = [double]$r.Y; x1 = [double]($r.X + $r.Width); y1 = [double]($r.Y + $r.Height) })
         }
         if ($tokens.Count -eq 0) { continue }
@@ -376,7 +427,9 @@ function Invoke-Ocr([string]$Base64) {
 function Get-OcrLanguageTag {
     try {
         Initialize-Ocr
-        return [string]$script:Engine.RecognizerLanguage.LanguageTag
+        $tag = [string]$script:Engine.RecognizerLanguage.LanguageTag
+        if ($script:LatinEngine) { $tag += ',' + $script:LatinEngine.RecognizerLanguage.LanguageTag }
+        return $tag
     } catch {
         Write-Log ('OCR 초기화 실패: {0}' -f $_.Exception.Message)
         return $null

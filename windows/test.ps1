@@ -257,7 +257,7 @@ try {
                 Check ([string]$line['text'] -ceq '안녕하세요 반갑습니다') '한글: 띄어쓰기' ('"' + $line['text'] + '"')
             }
             $line = Find-Line $r 'Live Text 2026 테스트 문장입니다'
-            Check ($null -ne $line) '한영 혼합: 글자(한국어 엔진 하나로 영문도 읽는지)' ('인식: ' + (Text-Of $r))
+            Check ($null -ne $line) '한영 혼합: 글자' ('인식: ' + (Text-Of $r))
             if ($line) {
                 Test-Box $line $img.boxes[1] '한영 혼합'
                 Check ([string]$line['text'] -ceq 'Live Text 2026 테스트 문장입니다') '한영 혼합: 띄어쓰기' ('"' + $line['text'] + '"')
