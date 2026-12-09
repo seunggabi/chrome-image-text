@@ -72,6 +72,12 @@ $psi.RedirectStandardInput = $true
 $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $false
 $psi.CreateNoWindow = $true
+# 콘솔 입력 코드 페이지가 UTF-8(65001)이면 .NET Framework가 StandardInput을 만들면서 BOM(EF BB BF)을
+# host의 stdin에 먼저 써 넣습니다. host는 이를 메시지 길이로 읽어 바로 종료합니다(브라우저는 BOM을 보내지 않음).
+# BOM 없는 UTF-8 인코딩으로 바꿔 두면 써 넣지 않습니다. 코드 페이지 자체는 그대로입니다.
+try {
+    if ([Console]::InputEncoding.CodePage -eq 65001) { [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false) }
+} catch { }
 $proc = [System.Diagnostics.Process]::Start($psi)
 $inStream = $proc.StandardInput.BaseStream
 $outStream = $proc.StandardOutput.BaseStream
