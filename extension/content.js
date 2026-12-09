@@ -601,7 +601,6 @@
       send({ type: 'copy-range', token: entry.token, from: a, to: b }).then((res) => {
         // 토큰 수명이 지났거나 서비스 워커가 다시 시작되어 토큰이 없으면 이 entry를 없애, 다음에 마우스를 올리면 새로 만듭니다.
         if (!res.ok && entries.get(entry.el) === entry) {
-          entry.token = null;
           removeEntry(entry.el);
           if (hoverTarget === entry.el) hoverTarget = null;
         }
