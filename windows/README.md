@@ -167,7 +167,7 @@ After installing, restart the browser. The host has to start again to use the ne
 
 ## Known limitations and unverified items
 
-- **Use together with the extension in a real Windows browser has not been verified.** The development PC is macOS. The self-test (`test.ps1`) passed on a Windows 11 PC with the Korean and English OCR languages installed and on GitHub Actions `windows-latest` (English only), but nothing beyond that has been checked. When you first use it, please run `test.ps1` first.
+- **Verified range.** Use together with the extension was verified on Windows 11 in Chrome and in Whale. The self-test (`test.ps1`) passed on a Windows 11 PC with the Korean and English OCR languages installed and on GitHub Actions `windows-latest` (English only). Other Windows versions and other browsers (Edge and so on) have not been checked. When you first use it, please run `test.ps1` first.
 - **Package identity requirement.** The Microsoft Learn documentation for the `Windows.Media.Ocr` namespace says it is "supported only in desktop apps with package identity (MSIX)". This host calls it from PowerShell without a package. It worked in the `test.ps1` runs above (a Windows 11 PC and `windows-latest`); other Windows versions have not been checked. If it does not work, it has to be changed to a packaged executable.
 - **Only PNG is accepted (PROTOCOL.md).** The extension re-encodes the pixels as PNG before sending, regardless of the original format. Before decoding, the host checks the following in order and rejects with `{id, error}` if anything does not match.
   1. Checks whether the first 8 bytes are the PNG signature. If not, "PNG 이미지만 받습니다" (only PNG images are accepted).

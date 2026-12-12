@@ -19,7 +19,7 @@ A real site — dragging over the text in a LinkedIn profile background photo, c
 ![Dragging over the text in a LinkedIn profile background photo, copying it and pasting it into the search box](docs/demo-linkedin.gif)
 
 Image Text is a Chrome extension (Manifest V3) that lets you **select the text inside an image by dragging with the mouse, and copy it**.
-It behaves like Live Text on macOS, and text recognition (OCR) runs only on this computer (macOS: Apple Vision).
+It behaves like Live Text on macOS, and text recognition (OCR) runs only on this computer (macOS: Apple Vision, Windows: the OCR built into Windows).
 Images are not sent to any external server.
 
 ## Install (macOS)
@@ -46,9 +46,9 @@ Instead of step 1, you can load the extension from this repository: `chrome://ex
 
 The ID of the unpacked extension is fixed by the `key` in `manifest.json` (it is listed in `extension-id.txt`), so it does not change between unpacked installs. The store builds have their own IDs; see "Extension IDs" below.
 
-### Install (Windows) — experimental
+### Install (Windows)
 
-The Windows helper is experimental. The helper's self-test (`windows\test.ps1`) passed on a Windows 11 PC with the Korean and English OCR languages installed, including the Korean and mixed Korean/English cases, and it also passed on GitHub Actions `windows-latest` together with install and uninstall (English only, because the runner has no Korean OCR language). Using it together with the extension in a real Windows browser has not been verified yet. See [windows/README.md](windows/README.md) (`windows\install.ps1`).
+On Windows the helper is a PowerShell script that uses the OCR built into Windows. Add the extension from the store as above, then run `windows\install.ps1`; see [windows/README.md](windows/README.md). It was verified on Windows 11 with the extension in Chrome and in Whale. The helper's self-test (`windows\test.ps1`) passed on a Windows 11 PC with the Korean and English OCR languages installed, including the Korean and mixed Korean/English cases, and on GitHub Actions `windows-latest` together with install and uninstall (English only, because the runner has no Korean OCR language). Other Windows versions and other browsers have not been checked.
 
 ## Usage
 
