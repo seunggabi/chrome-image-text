@@ -21,8 +21,9 @@ macOS의 Live Text처럼 동작하며, 글자 인식(OCR)은 이 컴퓨터 안�
 1. 브라우저에 확장을 추가합니다.
    - Chrome·Edge·Brave 등 Chromium 계열 브라우저: [Chrome 웹 스토어](https://chromewebstore.google.com/detail/image-text/mhgilciemehphbkbpbnhbohjdflpbcld)
    - Whale: [웨일 스토어](https://store.whale.naver.com/detail/hakcmknfpjaejaklnamaflcmijceolmi)
-2. 저장소를 내려받고 OCR 도우미를 설치합니다. Xcode Command Line Tools(`swiftc`)가 필요합니다.
+2. 터미널을 열고 아래 명령을 실행합니다. 저장소를 내려받고 OCR 도우미를 설치합니다. 도우미는 이 Mac에서 빌드하므로 Xcode Command Line Tools(`swiftc`)가 필요합니다. 첫 줄이 그것을 설치하며, 이미 있으면 건너뛰어도 됩니다.
    ```sh
+   xcode-select --install   # Xcode Command Line Tools가 아직 없을 때만
    git clone https://github.com/seunggabi/chrome-image-text.git
    cd chrome-image-text
    ./install.sh
@@ -40,7 +41,18 @@ macOS의 Live Text처럼 동작하며, 글자 인식(OCR)은 이 컴퓨터 안�
 
 ### 설치 (Windows)
 
-Windows에서는 도우미가 Windows에 들어 있는 OCR을 쓰는 PowerShell 스크립트입니다. 위와 같이 스토어에서 확장을 추가한 뒤 `windows\install.ps1`을 실행합니다. [windows/README.ko.md](windows/README.ko.md)를 보세요. Windows 11의 Chrome과 Whale에서 확장과 함께 동작하는 것을 확인했습니다. 도우미 자가 시험(`windows\test.ps1`)은 한국어·영어 OCR 언어가 설치된 Windows 11 PC에서 한글·한영 혼합 항목까지 통과했고, GitHub Actions의 `windows-latest`에서도 설치·삭제와 함께 통과했습니다(runner에는 한국어 OCR 언어가 없어 영어만). 다른 Windows 버전과 다른 브라우저는 확인하지 않았습니다.
+1. [Chrome 웹 스토어](https://chromewebstore.google.com/detail/image-text/mhgilciemehphbkbpbnhbohjdflpbcld)나 [웨일 스토어](https://store.whale.naver.com/detail/hakcmknfpjaejaklnamaflcmijceolmi)에서 브라우저에 확장을 추가합니다.
+2. PowerShell을 열고 아래 명령을 실행합니다. 컴파일러나 별도 런타임이 필요 없고 관리자 권한도 필요 없습니다.
+   ```powershell
+   git clone https://github.com/seunggabi/chrome-image-text.git
+   cd chrome-image-text
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\install.ps1
+   ```
+   Git이 없으면 이 페이지의 초록색 **Code** 버튼에서 ZIP을 내려받아 압축을 풀고, 그 폴더에서 마지막 줄만 실행합니다.
+
+도우미 제거는 `powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\uninstall.ps1`.
+
+Windows에서는 도우미가 Windows에 들어 있는 OCR을 쓰는 PowerShell 스크립트입니다. 자세한 내용은 [windows/README.ko.md](windows/README.ko.md)를 보세요. Windows 11의 Chrome과 Whale에서 확장과 함께 동작하는 것을 확인했습니다. 도우미 자가 시험(`windows\test.ps1`)은 한국어·영어 OCR 언어가 설치된 Windows 11 PC에서 한글·한영 혼합 항목까지 통과했고, GitHub Actions의 `windows-latest`에서도 설치·삭제와 함께 통과했습니다(runner에는 한국어 OCR 언어가 없어 영어만). 다른 Windows 버전과 다른 브라우저는 확인하지 않았습니다.
 
 ## 사용법
 

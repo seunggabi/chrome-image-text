@@ -29,8 +29,9 @@ The extension needs a small local OCR helper (a native messaging host), so there
 1. Add the extension to your browser.
    - Chrome, Edge, Brave and other Chromium browsers: [Chrome Web Store](https://chromewebstore.google.com/detail/image-text/mhgilciemehphbkbpbnhbohjdflpbcld)
    - Whale: [Whale Store](https://store.whale.naver.com/detail/hakcmknfpjaejaklnamaflcmijceolmi)
-2. Download this repository and install the OCR helper. Xcode Command Line Tools (`swiftc`) are required.
+2. Open Terminal and run the commands below. They download this repository and install the OCR helper. The helper is built on your Mac, which needs the Xcode Command Line Tools (`swiftc`); the first line installs them and can be skipped if you already have them.
    ```sh
+   xcode-select --install   # only if the Xcode Command Line Tools are not installed yet
    git clone https://github.com/seunggabi/chrome-image-text.git
    cd chrome-image-text
    ./install.sh
@@ -48,7 +49,18 @@ The ID of the unpacked extension is fixed by the `key` in `manifest.json` (it is
 
 ### Install (Windows)
 
-On Windows the helper is a PowerShell script that uses the OCR built into Windows. Add the extension from the store as above, then run `windows\install.ps1`; see [windows/README.md](windows/README.md). It was verified on Windows 11 with the extension in Chrome and in Whale. The helper's self-test (`windows\test.ps1`) passed on a Windows 11 PC with the Korean and English OCR languages installed, including the Korean and mixed Korean/English cases, and on GitHub Actions `windows-latest` together with install and uninstall (English only, because the runner has no Korean OCR language). Other Windows versions and other browsers have not been checked.
+1. Add the extension to your browser from the [Chrome Web Store](https://chromewebstore.google.com/detail/image-text/mhgilciemehphbkbpbnhbohjdflpbcld) or the [Whale Store](https://store.whale.naver.com/detail/hakcmknfpjaejaklnamaflcmijceolmi).
+2. Open PowerShell and run the commands below. No compiler or extra runtime is needed, and administrator rights are not required.
+   ```powershell
+   git clone https://github.com/seunggabi/chrome-image-text.git
+   cd chrome-image-text
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\install.ps1
+   ```
+   Without Git, download the ZIP from the green **Code** button on this page, unzip it, and run the last line inside that folder.
+
+To remove the helper, run `powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\uninstall.ps1`.
+
+On Windows the helper is a PowerShell script that uses the OCR built into Windows; details are in [windows/README.md](windows/README.md). It was verified on Windows 11 with the extension in Chrome and in Whale. The helper's self-test (`windows\test.ps1`) passed on a Windows 11 PC with the Korean and English OCR languages installed, including the Korean and mixed Korean/English cases, and on GitHub Actions `windows-latest` together with install and uninstall (English only, because the runner has no Korean OCR language). Other Windows versions and other browsers have not been checked.
 
 ## Usage
 
