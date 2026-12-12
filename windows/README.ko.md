@@ -4,7 +4,7 @@
 
 Chrome·Edge·Whale 확장이 이미지 속 글자를 읽을 때 쓰는 Windows용 host입니다. OCR은 Windows에 들어 있는 `Windows.Media.Ocr.OcrEngine`(WinRT)으로 합니다. 클라우드나 Tesseract는 쓰지 않습니다.
 
-메시지 형식은 저장소 루트 [`PROTOCOL.md`](../PROTOCOL.md)를 따릅니다.
+메시지 형식은 저장소 루트 [`PROTOCOL.ko.md`](../PROTOCOL.ko.md)를 따릅니다.
 
 ## 파일
 

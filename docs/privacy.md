@@ -1,4 +1,35 @@
-# Image Text 개인정보 처리방침
+# Image Text Privacy Policy
+
+English · [한국어](#한국어)
+
+Last modified: 2026-12-09
+
+Image Text (the "Extension") does not collect users' personal information.
+
+## Data processed and how
+
+- **Images**: When the user rests the mouse pointer over an image, the Extension performs text recognition (OCR) on that one image.
+  - If the image has an address, the Extension downloads the image directly from that address. This means downloading again, from the same server, the same image that the browser already received while displaying the page; no cookies or authentication information are sent when doing so.
+  - For images that cannot be fetched by address (blob:, canvas, CSS backgrounds, images visible only when logged in), the Extension captures the current screen and crops out only that image's area. The captured screen is used only for recognition and is not stored.
+  - Images are passed only to a helper program installed on the user's computer (macOS: Apple Vision) and are recognized within the computer.
+- **Recognized text**: Used only to display it in the Extension's own transparent text layer overlaid on the image (a frame from the Extension's origin that the visited page cannot read). To avoid recognizing the same image again, it is kept briefly, in memory only, while the browser is running, and is not saved to disk.
+- **Settings**: The list of names of sites on which the user has turned the Extension off is stored in the browser's extension storage (`chrome.storage.local`). This list does not leave the device.
+
+## Transmission and sharing
+
+- No data of any kind, including images, recognized text, and information about visited pages, is sent to the servers of the developer or any third party.
+- The Extension does not use analytics tools, advertising, or tracking code.
+- The Extension does not load and execute remote code.
+
+## Contact
+
+https://github.com/seunggabi/chrome-image-text/issues
+
+---
+
+## 한국어
+
+**Image Text 개인정보 처리방침**
 
 최종 수정: 2026-12-09
 

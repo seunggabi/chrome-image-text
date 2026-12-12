@@ -102,7 +102,7 @@ Chrome은 자동 시험하지 않습니다.
   base64 길이를 48 MiB 이하로 줄여 보냅니다. 도우미는 응답이 1,000,000바이트를 넘으면 단어별 상자를 빼고,
   그래도 넘으면 오류를 돌려줍니다.
 - **도우미** (`host/main.swift`): Apple Vision(`VNRecognizeTextRequest`, 한국어·영어, 정확도 우선)으로 인식하고
-  줄·단어 상자를 돌려줍니다. 메시지 형식은 [PROTOCOL.md](PROTOCOL.md).
+  줄·단어 상자를 돌려줍니다. 메시지 형식은 [PROTOCOL.ko.md](PROTOCOL.ko.md).
 
 ## 보안 (악의적인 페이지를 전제로 함)
 
