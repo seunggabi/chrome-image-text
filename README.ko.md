@@ -11,7 +11,7 @@
 ![LinkedIn 프로필 배경 사진의 글자를 드래그해 복사한 뒤 검색창에 붙여넣는 화면](docs/demo-linkedin.gif)
 
 웹페이지 **이미지 안의 글자를 마우스로 드래그해 선택하고 복사**하는 Chrome 확장입니다(Manifest V3).
-macOS의 Live Text처럼 동작하며, 글자 인식(OCR)은 이 컴퓨터 안에서만 합니다(macOS: Apple Vision).
+macOS의 Live Text처럼 동작하며, 글자 인식(OCR)은 이 컴퓨터 안에서만 합니다(macOS: Apple Vision, Windows: Windows에 들어 있는 OCR).
 이미지를 외부 서버로 보내지 않습니다.
 
 ## 설치 (macOS)
@@ -38,9 +38,9 @@ macOS의 Live Text처럼 동작하며, 글자 인식(OCR)은 이 컴퓨터 안�
 
 압축 해제로 설치한 확장의 ID는 `manifest.json`의 `key`로 고정되어 있어(`extension-id.txt`에 적혀 있음) 설치할 때마다 바뀌지 않습니다. 스토어 설치본은 ID가 따로 있습니다(아래 “확장 ID” 참고).
 
-### 설치 (Windows) — 실험적
+### 설치 (Windows)
 
-Windows용 도우미는 실험적입니다. 도우미 자가 시험(`windows\test.ps1`)은 한국어·영어 OCR 언어가 설치된 Windows 11 PC에서 한글·한영 혼합 항목까지 통과했고, GitHub Actions의 `windows-latest`에서도 설치·삭제와 함께 통과했습니다(runner에는 한국어 OCR 언어가 없어 영어만). 실제 Windows 브라우저에서 확장과 함께 쓰는 것은 아직 확인하지 않았습니다. [windows/README.ko.md](windows/README.ko.md)를 보세요(`windows\install.ps1`).
+Windows에서는 도우미가 Windows에 들어 있는 OCR을 쓰는 PowerShell 스크립트입니다. 위와 같이 스토어에서 확장을 추가한 뒤 `windows\install.ps1`을 실행합니다. [windows/README.ko.md](windows/README.ko.md)를 보세요. Windows 11의 Chrome과 Whale에서 확장과 함께 동작하는 것을 확인했습니다. 도우미 자가 시험(`windows\test.ps1`)은 한국어·영어 OCR 언어가 설치된 Windows 11 PC에서 한글·한영 혼합 항목까지 통과했고, GitHub Actions의 `windows-latest`에서도 설치·삭제와 함께 통과했습니다(runner에는 한국어 OCR 언어가 없어 영어만). 다른 Windows 버전과 다른 브라우저는 확인하지 않았습니다.
 
 ## 사용법
 

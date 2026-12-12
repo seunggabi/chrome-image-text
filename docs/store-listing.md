@@ -22,9 +22,9 @@ Image Text
 - 선택을 막아 둔 페이지(user-select: none)에서도 이미지 글자는 선택·복사됩니다.
 - 툴바 아이콘으로 사이트별로 켜고 끌 수 있습니다.
 
-글자 인식은 이 컴퓨터 안에서만 이루어집니다(macOS의 Apple Vision). 이미지를 외부 서버로 보내지 않으며, 인식한 글자는 확장 안의 글자층에만 있어 방문한 웹페이지가 읽을 수 없습니다.
+글자 인식은 이 컴퓨터 안에서만 이루어집니다(macOS의 Apple Vision, Windows의 내장 OCR). 이미지를 외부 서버로 보내지 않으며, 인식한 글자는 확장 안의 글자층에만 있어 방문한 웹페이지가 읽을 수 없습니다.
 
-※ 현재 macOS에서 동작합니다.
+※ macOS와 Windows 11에서 동작합니다.
 
 ※ 이 확장은 글자 인식을 위해 컴퓨터에 작은 도우미 프로그램(native messaging host)이 필요합니다. 설치 후 안내 화면에 나오는 방법(https://github.com/seunggabi/chrome-image-text )으로 한 번 설치하세요. 무료·오픈소스(MIT)입니다.
 
@@ -38,9 +38,9 @@ Select text inside images on any web page by dragging with the mouse, then copy 
 - Works even on pages that disable text selection.
 - Turn it on or off per site from the toolbar icon.
 
-Text recognition runs entirely on your computer (Apple Vision on macOS). The extension does not send images to any server, and the recognized text lives only in the extension's own text layer, which the web page cannot read.
+Text recognition runs entirely on your computer (Apple Vision on macOS, the built-in OCR on Windows). The extension does not send images to any server, and the recognized text lives only in the extension's own text layer, which the web page cannot read.
 
-Currently works on macOS.
+Works on macOS and Windows 11.
 
 Note: a small local helper (native messaging host) is required for OCR. The options page links to the install instructions (https://github.com/seunggabi/chrome-image-text ). Free and open source (MIT).
 
