@@ -167,7 +167,7 @@ Get-WindowsCapability -Online -Name "Language.OCR~~~ko-KR*"
 
 ## 알려진 제한과 미확인 사항
 
-- **실제 Windows 브라우저에서 확장과 함께 쓰는 것은 확인하지 않았습니다.** 개발 PC는 macOS입니다. 자가 시험(`test.ps1`)은 한국어·영어 OCR 언어가 설치된 Windows 11 PC와 GitHub Actions `windows-latest`(영어만)에서 통과했지만, 그 밖은 확인하지 않았습니다. 처음 쓸 때 `test.ps1`을 먼저 돌려 주세요.
+- **확인한 범위.** Windows 11의 Chrome과 Whale에서 확장과 함께 쓰는 것을 확인했습니다. 자가 시험(`test.ps1`)은 한국어·영어 OCR 언어가 설치된 Windows 11 PC와 GitHub Actions `windows-latest`(영어만)에서 통과했습니다. 다른 Windows 버전과 다른 브라우저(Edge 등)는 확인하지 않았습니다. 처음 쓸 때 `test.ps1`을 먼저 돌려 주세요.
 - **패키지 ID 요구.** Microsoft Learn의 `Windows.Media.Ocr` 네임스페이스 문서에는 "패키지 ID(MSIX)가 있는 데스크톱 앱에서만 지원"한다는 문구가 있습니다. 이 host는 패키지 없이 PowerShell에서 부릅니다. 위의 `test.ps1` 실행(Windows 11 PC, `windows-latest`)에서는 동작했고, 다른 Windows 버전은 확인하지 않았습니다. 동작하지 않으면 패키지된 실행 파일로 바꿔야 합니다.
 - **PNG만 받습니다(PROTOCOL.md).** 확장은 원본 형식과 상관없이 픽셀을 PNG로 다시 인코딩해 보냅니다. host는 디코드하기 전에 다음 순서로 검사하고, 어긋나면 `{id, error}`로 거부합니다.
   1. 첫 8바이트가 PNG 시그니처인지 봅니다. 아니면 "PNG 이미지만 받습니다".
