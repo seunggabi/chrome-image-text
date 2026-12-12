@@ -55,6 +55,8 @@
   let root = null;
   const entries = new Map(); // 대상 요소 -> { el, frame, boxes, frac, token, ready, w, h, ... }
   const inflight = new Set();
+  const recapturedAt = new WeakMap(); // 요소 -> 마지막으로 다시 인식(재캡처)을 시작한 시각
+  const RECAPTURE_COOLDOWN_MS = 2000; // 같은 요소는 이보다 자주 다시 캡처하지 않음(페이지가 조금씩 스크롤해 캡처를 반복시키는 것 방지)
   const pendingChecks = new Map(); // 캡처 재확인 id -> { el, rect, base }
   const frameEntries = new WeakMap(); // 우리가 만든 글자층 프레임 -> entry
   const shownToasts = new Set();
@@ -310,9 +312,29 @@
     }
     const rect = { left, top, width: right - left, height: bottom - top };
     // 캡처할 때는 우리 글자층도 믿지 않습니다: 그 영역에 걸친 글자층은 먼저 없앤 뒤, 남은 프레임이 하나라도 겹치면 거부.
+    // 다시 인식하는 바로 그 요소의 글자층만은 없애지 않고 캡처하는 동안 숨겼다가 되살립니다(실패해도 이전 글자층이 남도록).
+    const hidden = [];
     for (const entry of [...entries.values()]) {
-      if ([...entry.frame.getClientRects()].some((r) => rectsOverlap(r, rect))) removeEntry(entry.el);
+      if (![...entry.frame.getClientRects()].some((r) => rectsOverlap(r, rect))) continue;
+      if (entry.el === el) {
+        entry.hidden = true;
+        entry.frame.style.setProperty('display', 'none', 'important');
+        hidden.push(entry);
+      } else {
+        removeEntry(entry.el);
+      }
     }
+    try {
+      return await captureRect(el, rect, base, left, top);
+    } finally {
+      for (const entry of hidden) {
+        entry.hidden = false;
+        if (entries.get(entry.el) === entry) place(entry);
+      }
+    }
+  }
+
+  async function captureRect(el, rect, base, left, top) {
     if (framesOverlap(rect)) {
       return { ok: false, error: '다른 프레임이 겹친 영역은 캡처하지 않습니다', code: 'capture-unavailable' };
     }
@@ -364,11 +386,35 @@
     return recognizeByCapture(el);
   }
 
+  /**
+   * 화면 캡처로 요소의 일부만 인식했는데(그때 화면에 보이던 부분), 지금은 그 밖의 부분도 화면에 보이는지(스크롤 등).
+   * 그러면 다시 올렸을 때 지금 보이는 영역으로 다시 인식합니다.
+   */
+  function needsRecapture(el) {
+    const entry = entries.get(el);
+    if (!entry || window.top !== window || inUse(entry)) return false;
+    if (Date.now() - (recapturedAt.get(el) || 0) < RECAPTURE_COOLDOWN_MS) return false;
+    const cap = textBox(entry);
+    const b = baseBox(el);
+    const pad = 8;
+    return Math.max(0, b.left) < cap.left - pad || Math.max(0, b.top) < cap.top - pad
+      || Math.min(window.innerWidth, b.left + b.width) > cap.left + cap.width + pad
+      || Math.min(window.innerHeight, b.top + b.height) > cap.top + cap.height + pad;
+  }
+
+  /** 사용자가 이 글자층을 쓰는 중인지(누르고 있음, 상자 방식 선택·드래그, 글자층 프레임 안에 선택이 있음). */
+  function inUse(entry) {
+    return pressedEntry === entry || boxDrag === entry || !!entry.sel || entry.layerSelected === true;
+  }
+
   async function activate(el) {
-    if (!enabled || entries.has(el) || inflight.has(el) || !el.isConnected) return;
+    // 일부만 캡처한 글자층을 다시 인식할 때는 새 결과를 받을 때까지 이전 글자층을 그대로 둡니다.
+    const old = needsRecapture(el) ? entries.get(el) : null;
+    if (!enabled || (entries.has(el) && !old) || inflight.has(el) || !el.isConnected) return;
     const box = baseBox(el);
     if (box.width < MIN_SIZE || box.height < MIN_SIZE) return;
     if (el instanceof HTMLImageElement && !(el.complete && el.naturalWidth)) return;
+    if (old) recapturedAt.set(el, Date.now());
     inflight.add(el);
     try {
       const res = await recognize(el);
@@ -377,6 +423,11 @@
         return;
       }
       if (!enabled || !el.isConnected || !res.result.token) return;
+      if (old && entries.get(el) === old) {
+        // 인식하는 사이에 사용자가 이 글자층을 쓰기 시작했으면 바꾸지 않습니다.
+        if (inUse(old)) return;
+        removeEntry(el);
+      }
       addEntry(el, res.result, res.frac);
     } finally {
       inflight.delete(el);
@@ -620,6 +671,7 @@
       failLayer(entry);
       return;
     }
+    if (entry.hidden) return; // 다시 캡처하는 동안 숨겨 둔 글자층
     const box = textBox(entry);
     const visible = box.width > 0 && box.height > 0 && el.getClientRects().length > 0;
     entry.frame.style.setProperty('display', visible ? 'block' : 'none', 'important');
@@ -657,6 +709,8 @@
         clearTimeout(entry.readyTimer);
         // 이제부터 clip-path(줄 상자) 안에서는 늘 글자층이 마우스를 받습니다.
         entry.frame.style.setProperty('pointer-events', 'auto', 'important');
+      } else if (e.data.type === 'itx-selection') {
+        entry.layerSelected = e.data.selected === true;
       } else if (e.data.type === 'itx-press') {
         setPressed(entry, e.data.pressed === true);
       } else if (e.data.type === 'itx-layer-error') {
@@ -702,10 +756,10 @@
     if (!enabled) return;
     if (isOurFrame(move.target)) return;
     const target = findTarget(move);
-    if (target === hoverTarget) return;
+    if (target === hoverTarget && !(target && needsRecapture(target))) return;
     hoverTarget = target;
     clearTimeout(hoverTimer);
-    if (target && !entries.has(target)) {
+    if (target && (!entries.has(target) || needsRecapture(target))) {
       hoverTimer = setTimeout(() => {
         if (hoverTarget === target) activate(target);
       }, HOVER_DELAY_MS);
@@ -753,9 +807,9 @@
   function showInstallToast(os, code) {
     let how;
     if (code === 'host-forbidden') {
-      how = '도우미가 이 확장의 ID를 허용하지 않습니다. 설정 화면에 나온 ID를 extension-id.txt에 추가하고 설치 스크립트를 다시 실행하세요.';
+      how = '도우미가 이 확장의 ID를 허용하지 않습니다. 저장소를 최신으로 내려받아 설치 스크립트를 다시 실행하세요.';
     } else if (os === 'win') {
-      how = '(Windows 지원은 실험적입니다) 저장소를 내려받아 PowerShell에서 windows\\install.ps1 을 실행하세요.';
+      how = '저장소를 내려받아 PowerShell에서 windows\\install.ps1 을 실행하세요.';
     } else {
       how = '저장소를 내려받아 터미널에서 ./install.sh 를 실행하세요.';
     }
