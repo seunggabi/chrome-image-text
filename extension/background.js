@@ -19,6 +19,12 @@ const HOST_NAME = 'com.seunggabi.image_text';
 const MAX_BASE64_LENGTH = 48 * 1024 * 1024;
 // Vision 인식에 이보다 큰 해상도는 필요 없고 시간만 오래 걸리므로 긴 변을 줄입니다(host는 8192px까지 받음).
 const MAX_EDGE = 4096;
+// 작은 이미지(썸네일)는 글자가 몇 px뿐이라 OCR이 놓치거나 틀리게 읽습니다. 긴 변이 SMALL_EDGE보다 작으면 키워서 보냅니다.
+// 상자 좌표는 0~1 비율이라 배율과 무관합니다.
+// ponytail: 엔진 구분 없는 고정 기준(긴 변 600px 미만 → 1200px, 최대 4배). 엔진마다 다르게 하려면 host가 알려 주는 platform으로 나누기.
+const SMALL_EDGE = 600;
+const UPSCALE_EDGE = 1200;
+const MAX_UPSCALE = 4;
 // 첫 요청은 Vision 모델을 불러오느라 30초 가까이 걸릴 수 있습니다.
 const OCR_TIMEOUT_MS = 120000;
 const PING_TIMEOUT_MS = 10000;
@@ -227,7 +233,8 @@ async function prepareImage(blob) {
   }
   try {
     if (tooLarge(bitmap.width, bitmap.height)) throw new OcrError('이미지가 너무 큽니다', 'too-large');
-    let scale = Math.min(1, MAX_EDGE / Math.max(bitmap.width, bitmap.height));
+    const edge = Math.max(bitmap.width, bitmap.height);
+    let scale = edge < SMALL_EDGE ? Math.min(MAX_UPSCALE, UPSCALE_EDGE / edge) : Math.min(1, MAX_EDGE / edge);
     for (;;) {
       const png = await encodePng(bitmap, scale);
       if (png.size * 4 / 3 <= MAX_BASE64_LENGTH) return blobToBase64(png);
