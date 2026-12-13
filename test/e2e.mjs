@@ -135,6 +135,10 @@ const PAGES = {
   linkpartialfail: `<div style="height: 660px"></div>
     <a href="/navigated" target="_blank" rel="noopener noreferrer">${img(`${IMG_ORIGIN}/auth.png?linkpartialfail`, 'width="900" height="320" style="max-width: 100%"')}</a>
     <div style="height: 1200px"></div>`,
+  // 실제 사이트의 링크 이미지 변형: 이미지 저장을 막으려 img에 pointer-events: none 을 준 경우(마우스 대상이 <a>가 됨)
+  linkpe: `<a href="/navigated" style="display: inline-block">${img(`${IMG_ORIGIN}/ko.png?linkpe`, 'width="900" height="320" style="pointer-events: none"')}</a>`,
+  // 카드 전체를 덮는 빈 링크가 이미지 위에 놓인 경우(stretched link)
+  linkcover: `<div style="position: relative; width: 900px">${img(`${IMG_ORIGIN}/ko.png?linkcover`)}<a href="/navigated" style="position: absolute; inset: 0"></a></div>`,
   // GitHub PR 본문처럼 링크로 감싼 이미지에서 글자 위에 도착하자마자 누르기
   linkquick: `<a href="/navigated">${img(`${IMG_ORIGIN}/ko.png?linkquick`)}</a>`,
   // 어두운 테마 페이지(메타 color-scheme: light dark, 브라우저 dark 선호는 시험에서 흉내 냄)
@@ -292,10 +296,14 @@ const PAGE_ORIGIN = `http://page.site.test:${pageServer.address().port}`;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'itx-e2e-'));
 const profile = path.join(tmp, 'profile');
 fs.mkdirSync(profile);
-execFileSync(path.join(ROOT, 'install.sh'), ['--dir', path.join(profile, 'NativeMessagingHosts')], {
-  env: { ...process.env, ITX_INSTALL_DIR: path.join(tmp, 'host') },
-  stdio: ['ignore', 'ignore', 'inherit'],
-});
+// Windows에서는 Chromium이 host manifest를 레지스트리(HKCU)에서 찾으므로, windows\install.ps1 로 이미 설치한 host를 그대로 씁니다.
+const WIN = process.platform === 'win32';
+if (!WIN) {
+  execFileSync(path.join(ROOT, 'install.sh'), ['--dir', path.join(profile, 'NativeMessagingHosts')], {
+    env: { ...process.env, ITX_INSTALL_DIR: path.join(tmp, 'host') },
+    stdio: ['ignore', 'ignore', 'inherit'],
+  });
+}
 
 const launchArgs = [
   `--disable-extensions-except=${EXT_DIR}`,
@@ -425,8 +433,13 @@ async function dragCopy(page, from, to) {
   return { clipboard, pageSelection };
 }
 
+/** 복사한 글자가 기대와 같은지. Windows OCR은 한글 낱말 사이 띄어쓰기를 주지 않고 줄바꿈이 CRLF라, Windows에서는 공백을 빼고 비교합니다. */
+function same(got, expected) {
+  return WIN ? String(got).replace(/\s+/g, '') === expected.replace(/\s+/g, '') : got === expected;
+}
+
 function checkCopy(name, got, expected) {
-  record(name, got.clipboard === expected,
+  record(name, same(got.clipboard, expected),
     `기대 ${JSON.stringify(expected)} | 클립보드 ${JSON.stringify(got.clipboard)} | (참고) 페이지 getSelection ${JSON.stringify(got.pageSelection)}`);
 }
 
@@ -526,7 +539,7 @@ async function securityCases() {
     const inLayer = lf ? await lf.evaluate(() => String(window.getSelection())) : 'no-frame';
     await page.keyboard.press('ControlOrMeta+c');
     const clipboard = await page.evaluate(() => navigator.clipboard.readText());
-    record('[보안] 드래그 중·후 페이지 getSelection()은 비어 있고, 복사는 됨', ready && during === '' && after === '' && clipboard === TWO_LINES,
+    record('[보안] 드래그 중·후 페이지 getSelection()은 비어 있고, 복사는 됨', ready && during === '' && after === '' && same(clipboard, TWO_LINES),
       `드래그 중 ${JSON.stringify(during)} | 후 ${JSON.stringify(after)} | 클립보드 ${JSON.stringify(clipboard)} | (진단) 누르기 전 맨 위 ${topBefore}, 글자층 안 선택 ${JSON.stringify(inLayer)}`);
     await page.close();
   }
@@ -727,7 +740,7 @@ async function boxModeCases() {
       await worker.evaluate(() => { callHost = globalThis.__origCallHost; });
     }
     const oneBox = JSON.stringify(unit) === JSON.stringify([[{ x: 0.1, y: 0.2, w: 0.5, h: 0.1 }]]);
-    record('[sandbox] 단어 상자가 없으면 글자 수로 상자를 만들지 않고 줄 단위로 선택·복사', oneBox && clip === LINE2,
+    record('[sandbox] 단어 상자가 없으면 글자 수로 상자를 만들지 않고 줄 단위로 선택·복사', oneBox && same(clip, LINE2),
       `콘텐츠 스크립트에 주는 단어 상자 ${JSON.stringify(unit)} | 한 줄 일부 드래그 후 클립보드 ${JSON.stringify(clip)} (기대 ${JSON.stringify(LINE2)})`);
   }
   {
@@ -770,7 +783,7 @@ async function boxModeCases() {
     await sandboxDragCopy(page, ...MULTI);
     const clip = await readClipboard();
     record('[sandbox] 수명이 지난 상자 방식 토큰은 복사에 쓰이지 않고 지워지며, 다시 올리면 새로 만들어 복사됨',
-      ready && expiredClip === '(비어 있음)' && agedGone && again && clip === TWO_LINES,
+      ready && expiredClip === '(비어 있음)' && agedGone && again && same(clip, TWO_LINES),
       JSON.stringify({ ready, expiredClip, agedTokenDeleted: agedGone, rebuilt: again, clip }));
     await page.close();
   }
@@ -825,7 +838,7 @@ async function recaptureCases() {
       await page.keyboard.press('ControlOrMeta+c');
       clip = await page.evaluate(() => navigator.clipboard.readText());
     }
-    record('[재캡처] 선택해 둔 글자층은 스크롤 후 머물러도 다시 캡처로 없애지 않고 Cmd+C로 복사됨', ready && clip === LINE1,
+    record('[재캡처] 선택해 둔 글자층은 스크롤 후 머물러도 다시 캡처로 없애지 않고 Cmd+C로 복사됨', ready && same(clip, LINE1),
       `기대 ${JSON.stringify(LINE1)} | 클립보드 ${JSON.stringify(clip)} | 캡처 횟수 ${JSON.stringify(caps)} | (진단) 스크롤 전 글자층 안 선택 ${JSON.stringify(selected)}`);
     await page.close();
   }
@@ -850,7 +863,7 @@ async function recaptureCases() {
       }
       clip = (await dragCopy(page, [GLYPHS.line1.left + 1, GLYPHS.line1.midY], [GLYPHS.line1.right + 40, GLYPHS.line1.midY])).clipboard;
     }
-    record('[재캡처] 다시 캡처가 실패해도 이전 글자층이 남아 복사됨', ready && attempts >= 1 && clip === LINE1,
+    record('[재캡처] 다시 캡처가 실패해도 이전 글자층이 남아 복사됨', ready && attempts >= 1 && same(clip, LINE1),
       `실패한 재캡처 ${attempts}회 | 기대 ${JSON.stringify(LINE1)} | 클립보드 ${JSON.stringify(clip)}`);
     await page.close();
   }
@@ -891,7 +904,7 @@ async function quickPressCase() {
   }
   const drags = await page.evaluate(() => window.__drags).catch(() => 'navigated');
   record('<a> 안 이미지: 글자 위에 도착하자마자 눌러 끌어도 링크 끌기 대신 글자 선택(3회)',
-    clips.length === 3 && clips.every((c) => c === TWO_LINES) && drags === 0 && page.url() === start,
+    clips.length === 3 && clips.every((c) => same(c, TWO_LINES)) && drags === 0 && page.url() === start,
     JSON.stringify({ clips, dragstart: drags, url: page.url() }));
   await page.close();
 }
@@ -1070,6 +1083,16 @@ try {
       (await layerAtGlyph(page)) && /:text$/.test(cursor), `맨 위 ${hit} | 프레임 안 ${cursor}`);
     checkCopy('<a> 안 캡처 이미지: 처음에 안 보이던 줄도 드래그 → Cmd+C', await dragCopy(page, ...PARTIAL), 'Live Text 2026');
     record('<a> 안 캡처 이미지: 글자 드래그로 링크가 열리지 않음', context.pages().length === tabs && !page.url().endsWith('/navigated'), `탭 ${tabs} → ${context.pages().length}`);
+    await page.close();
+  }
+  for (const [name, label] of [['linkpe', '<a> 안 pointer-events:none 이미지'], ['linkcover', '이미지를 덮은 <a>']]) {
+    const page = await openPage(name);
+    if (await recognized(page, label)) {
+      checkCopy(`${label}: 여러 줄 드래그 → Cmd+C`, await dragCopy(page, ...MULTI), TWO_LINES);
+      const blank = await imagePoint(page, GLYPHS.blank.x, GLYPHS.blank.y);
+      await Promise.all([page.waitForURL('**/navigated', { timeout: 5000 }).catch(() => {}), page.mouse.click(blank.x, blank.y)]);
+      record(`${label}: 글자 없는 곳 클릭은 링크 이동`, page.url().endsWith('/navigated'), page.url());
+    }
     await page.close();
   }
   await recaptureCases();
@@ -1277,7 +1300,7 @@ try {
     }, urls);
     record('내부망·비 http(s) 주소는 fetch 차단(→ 캡처 경로로 넘김)', Object.values(codes).every((c) => c === 'need-capture'), JSON.stringify(codes));
   }
-  await missingHostCase();
+  if (!WIN) await missingHostCase(); // Windows는 host 등록이 프로필이 아니라 레지스트리에 있어 "미설치" 상태를 만들 수 없음
 } catch (e) {
   if (e.message !== 'SECURITY_ONLY') record('시험 실행 중 오류', false, String(e && e.stack || e));
 }

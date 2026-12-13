@@ -148,6 +148,15 @@
       if (isOurFrame(el)) continue;
       if (isMedia(el)) return el;
     }
+    // pointer-events: none 인 이미지(저장 방지용, 링크로 감싼 경우가 많음)는 위 조사에 나오지 않습니다.
+    // 마우스 대상(링크 등) 안에서 그 지점을 덮은 이미지를 찾습니다.
+    // ponytail: 대상이 body·html이면 찾지 않음(문서 전체를 매번 조사하지 않으려고). 필요해지면 문서 전체로 넓히기.
+    if (t !== document.body && t !== document.documentElement) {
+      for (const el of t.querySelectorAll('img, canvas')) {
+        const r = el.getBoundingClientRect();
+        if (move.clientX >= r.left && move.clientX < r.right && move.clientY >= r.top && move.clientY < r.bottom) return el;
+      }
+    }
     for (let el = t, i = 0; el && i < 3 && el !== document.body && el !== document.documentElement; el = el.parentElement, i++) {
       if (backgroundUrl(el)) return el;
     }
@@ -324,22 +333,26 @@
         removeEntry(entry.el);
       }
     }
-    try {
-      return await captureRect(el, rect, base, left, top);
-    } finally {
-      for (const entry of hidden) {
+    // 캡처가 끝나면(재확인에 답한 뒤) 바로 되살립니다. OCR이 도는 동안에는 이전 글자층을 계속 쓸 수 있습니다.
+    const restore = () => {
+      for (const entry of hidden.splice(0)) {
         entry.hidden = false;
         if (entries.get(entry.el) === entry) place(entry);
       }
+    };
+    try {
+      return await captureRect(el, rect, base, left, top, restore);
+    } finally {
+      restore();
     }
   }
 
-  async function captureRect(el, rect, base, left, top) {
+  async function captureRect(el, rect, base, left, top, restore) {
     if (framesOverlap(rect)) {
       return { ok: false, error: '다른 프레임이 겹친 영역은 캡처하지 않습니다', code: 'capture-unavailable' };
     }
     // 첫 검사부터 재검사까지 문서 변화를 계속 감시합니다. 그 사이 프레임 계열 요소가 추가·변경되었으면 결과를 버립니다.
-    const check = { el, rect, base, changed: false };
+    const check = { el, rect, base, restore, changed: false };
     check.observer = new MutationObserver((records) => {
       if (framesChanged(records)) check.changed = true;
     });
@@ -370,6 +383,7 @@
     const ok = !!check && !framesChanged(check.observer.takeRecords())
       && !check.changed && check.el.isConnected && !framesOverlap(check.rect) && sameBox(baseBox(check.el), check.base);
     sendResponse({ ok });
+    if (check) check.restore(); // 화면은 이미 찍혔으므로 숨겨 둔 글자층을 되살림
     return false;
   });
 
@@ -417,7 +431,8 @@
     if (old) recapturedAt.set(el, Date.now());
     inflight.add(el);
     try {
-      const res = await recognize(el);
+      // 다시 인식하는 요소는 이미 주소로 가져오지 못한 것이므로 바로 화면 캡처로 갑니다.
+      const res = await (old ? recognizeByCapture(el) : recognize(el));
       if (!res.ok) {
         if (res.code === 'host-missing' || res.code === 'host-forbidden') showInstallToast(res.os, res.code);
         return;
@@ -627,6 +642,8 @@
     if (!e.isTrusted || e.button !== 0) return;
     const entry = boxHosts.get(e.target);
     clearBoxSelections(entry);
+    // 페이지를 누르면 글자층 프레임 안의 선택은 더 쓰이지 않지만 프레임은 그 변화를 알리지 않습니다.
+    for (const other of entries.values()) other.layerSelected = false;
     if (!entry || !entry.ready || entries.get(entry.el) !== entry) return;
     e.preventDefault(); // 페이지 글자 선택·이미지 끌기 대신 글자층 선택
     const w = wordAt(entry, e.clientX, e.clientY);
@@ -756,10 +773,11 @@
     if (!enabled) return;
     if (isOurFrame(move.target)) return;
     const target = findTarget(move);
-    if (target === hoverTarget && !(target && needsRecapture(target))) return;
+    const again = !!target && needsRecapture(target);
+    if (target === hoverTarget && !again) return;
     hoverTarget = target;
     clearTimeout(hoverTimer);
-    if (target && (!entries.has(target) || needsRecapture(target))) {
+    if (target && (!entries.has(target) || again)) {
       hoverTimer = setTimeout(() => {
         if (hoverTarget === target) activate(target);
       }, HOVER_DELAY_MS);
