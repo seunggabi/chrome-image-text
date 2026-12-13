@@ -148,15 +148,17 @@
       if (isOurFrame(el)) continue;
       if (isMedia(el)) return el;
     }
-    // pointer-events: none 인 이미지(저장 방지용, 링크로 감싼 경우가 많음)는 위 조사에 나오지 않습니다.
-    // 마우스 대상(링크 등) 안에서 그 지점을 덮은 이미지를 찾습니다.
-    // ponytail: 대상이 body·html이면 찾지 않음(문서 전체를 매번 조사하지 않으려고). 필요해지면 문서 전체로 넓히기.
-    if (t !== document.body && t !== document.documentElement) {
-      for (const el of t.querySelectorAll('img, canvas')) {
-        const r = el.getBoundingClientRect();
-        if (move.clientX >= r.left && move.clientX < r.right && move.clientY >= r.top && move.clientY < r.bottom) return el;
-      }
+    // pointer-events: none 인 이미지(저장 방지용)는 위 조사에 나오지 않습니다. 마우스 대상을 감싼 링크 안에서
+    // 그 지점을 덮은, 보이는 이미지를 찾습니다. 겹쳐 있으면 문서에서 뒤에 오는 것(보통 위에 그려짐)을 고릅니다.
+    // ponytail: 링크(<a>) 안만 조사(조사 범위를 작게). 링크 밖 pointer-events: none 이미지도 필요해지면 범위를 넓히기.
+    const link = t.closest('a');
+    let found = null;
+    for (const el of link ? link.querySelectorAll('img, canvas') : []) {
+      const r = el.getBoundingClientRect();
+      if (move.clientX < r.left || move.clientX >= r.right || move.clientY < r.top || move.clientY >= r.bottom) continue;
+      if (getComputedStyle(el).pointerEvents === 'none' && el.checkVisibility({ visibilityProperty: true, opacityProperty: true })) found = el;
     }
+    if (found) return found;
     for (let el = t, i = 0; el && i < 3 && el !== document.body && el !== document.documentElement; el = el.parentElement, i++) {
       if (backgroundUrl(el)) return el;
     }

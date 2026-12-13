@@ -110,6 +110,8 @@
     selected = now;
     tell('itx-selection', { selected });
   });
+  // 포커스가 페이지로 넘어가면 부모는 이 선택을 더 쓰지 않는 것으로 봅니다. 돌아와 선택을 바꾸면 다시 알리도록 맞춥니다.
+  window.addEventListener('blur', () => { selected = false; });
   // 이미지처럼 끌어 옮겨지지 않게
   document.addEventListener('dragstart', (e) => e.preventDefault(), true);
 
