@@ -3,7 +3,7 @@
 //   부모에게 알리면, 이 프레임을 만든 콘텐츠 스크립트가 그 nonce와 자기 토큰을 서비스 워커에 넘겨 묶습니다. 서비스 워커는
 //   인사를 보낸 바로 이 프레임에만 글자로 답합니다. 주소에는 비밀이 없고, 부모(페이지)가 보내는 postMessage는 받지 않습니다.
 // - 페이지는 다른 출처인 이 문서의 글자·선택을 읽을 수 없습니다. 복사(Cmd+C)도 이 문서 안에서 일어납니다.
-// - 부모에게는 비밀이 아닌 신호만 보냅니다: 인사(itx-hello, nonce), 준비됨(itx-layer-ready), 누름·뗌(itx-press),
+// - 부모에게는 비밀이 아닌 신호만 보냅니다: 인사(itx-hello, nonce), 준비됨(itx-layer-ready), 누름·뗌(itx-press), 선택 있음·없음(itx-selection),
 //   실패(itx-layer-error). 이 프레임이 마우스를 받는 영역은 부모(콘텐츠 스크립트)가 줄 상자 위치로 정한 clip-path이고,
 //   여기서 누른 동안에는 부모가 clip-path를 풀어 줄 끝 너머로 끌어도 이 프레임이 계속 받습니다.
 // - PDF.js 텍스트 레이어처럼 줄 상자 높이로 글자 크기를 정하고 scaleX로 너비를 맞추며, 줄 끝에 <br>을 넣어
@@ -102,6 +102,16 @@
     dragging = false;
     tell('itx-press', { pressed: false });
   }, true);
+  // 이 문서 안에 선택이 있는지(글자 없이 참·거짓만) 부모에게 알립니다. 선택해 둔 글자층을 다시 인식하느라 없애지 않게 합니다.
+  let selected = false;
+  document.addEventListener('selectionchange', () => {
+    const now = !!String(window.getSelection());
+    if (now === selected) return;
+    selected = now;
+    tell('itx-selection', { selected });
+  });
+  // 포커스가 페이지로 넘어가면 부모는 이 선택을 더 쓰지 않는 것으로 봅니다. 돌아와 선택을 바꾸면 다시 알리도록 맞춥니다.
+  window.addEventListener('blur', () => { selected = false; });
   // 이미지처럼 끌어 옮겨지지 않게
   document.addEventListener('dragstart', (e) => e.preventDefault(), true);
 
