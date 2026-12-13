@@ -1118,6 +1118,21 @@ try {
     await page.close();
   }
   {
+    // 작은 이미지는 키워서, 큰 이미지는 그대로 host에 보냄(PNG 헤더의 너비·높이로 확인)
+    const sizes = await worker.evaluate(async () => {
+      const out = [];
+      for (const [w, h] of [[300, 200], [100, 50], [900, 320]]) {
+        const canvas = new OffscreenCanvas(w, h);
+        canvas.getContext('2d');
+        const b64 = await prepareImage(await canvas.convertToBlob({ type: 'image/png' }));
+        const b = Uint8Array.from(atob(b64.slice(0, 64)), (c) => c.charCodeAt(0));
+        out.push([(b[16] << 24) + (b[17] << 16) + (b[18] << 8) + b[19], (b[20] << 24) + (b[21] << 16) + (b[22] << 8) + b[23]].join('x'));
+      }
+      return out.join(' ');
+    });
+    record('작은 이미지는 키워서 OCR(300x200→1200x800, 100x50→400x200), 큰 이미지는 그대로', sizes === '1200x800 400x200 900x320', sizes);
+  }
+  {
     // 투명 PNG: host로 가는 PNG가 불투명(알파 없음)인지 + 실제 복사
     const header = await worker.evaluate(async (src) => {
       const blob = await (await fetch(src)).blob();
