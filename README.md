@@ -119,7 +119,8 @@ by automated tests. `npm test` runs on Chrome for Testing; branded Chrome is not
   the helper exits), and it has a result cache per image URL (long `data:` URLs are keyed by SHA-256 hash) and a concurrency limit (2).
 - **Size limits**: according to the [Chrome documentation](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging),
   a helper → Chrome message is at most 1 MB and a Chrome → helper message is at most 64 MiB. The extension shrinks the long side to 4096px or less and
-  the base64 length to 48 MiB or less before sending. If its response exceeds 1,000,000 bytes, the helper drops the per-word boxes,
+  the base64 length to 48 MiB or less before sending. Images whose long side is under 600px are enlarged first (long side up to 1200px, at most 4x), because
+  text only a few pixels high is misread or missed. If its response exceeds 1,000,000 bytes, the helper drops the per-word boxes,
   and if it is still too large it returns an error.
 - **Helper** (`host/main.swift`): recognizes text with Apple Vision (`VNRecognizeTextRequest`, Korean and English, accuracy first) and
   returns line and word boxes. The message format is in [PROTOCOL.md](PROTOCOL.md).

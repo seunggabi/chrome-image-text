@@ -226,8 +226,9 @@ const PAGES = {
   // CSP sandbox 페이지(스크립트 금지) / sandbox allow-scripts(출처 opaque)
   sbxpage: img(`${IMG_ORIGIN}/ko.png?sbxpage`),
   sbxscripts: img(`${IMG_ORIGIN}/ko.png?sbxscripts`),
-  // 상자 방식 시험용 sandbox 페이지(단어 상자 없음 / 정리 / 토큰 수명)
+  // 상자 방식 시험용 sandbox 페이지(단어 상자 없음 / 여러 단 / 정리 / 토큰 수명)
   sbxnowords: img(`${IMG_ORIGIN}/ko.png?sbxnowords`),
+  sbxcolumns: img(`${IMG_ORIGIN}/ko.png?sbxcolumns`),
   sbxrelease: img(`${IMG_ORIGIN}/ko.png?sbxrelease`),
   sbxttl: img(`${IMG_ORIGIN}/ko.png?sbxttl`),
   // 글자층 프레임 주소를 보고 같은 주소로 자기 프레임을 띄움(경합), remove면 진짜 프레임도 없앰
@@ -742,6 +743,34 @@ async function boxModeCases() {
     const oneBox = JSON.stringify(unit) === JSON.stringify([[{ x: 0.1, y: 0.2, w: 0.5, h: 0.1 }]]);
     record('[sandbox] 단어 상자가 없으면 글자 수로 상자를 만들지 않고 줄 단위로 선택·복사', oneBox && same(clip, LINE2),
       `콘텐츠 스크립트에 주는 단어 상자 ${JSON.stringify(unit)} | 한 줄 일부 드래그 후 클립보드 ${JSON.stringify(clip)} (기대 ${JSON.stringify(LINE2)})`);
+  }
+  {
+    // 같은 높이에 줄이 둘(여러 단)이면 드래그한 쪽 줄을 골라야 함(host 결과를 고정해 확인)
+    await worker.evaluate(() => {
+      globalThis.__origCallHost = callHost;
+      callHost = async () => ({
+        lines: [['left one', 0.05, 0.14], ['right one', 0.55, 0.145], ['left two', 0.05, 0.42], ['right two', 0.55, 0.415]]
+          .map(([text, x, y]) => ({ text, x, y, w: 0.3, h: 0.13 })),
+      });
+    });
+    const clips = [];
+    let ready = false;
+    try {
+      await writeClipboard('(비어 있음)');
+      const opened = await openSandbox(`${PAGE_ORIGIN}/sbxcolumns`);
+      ready = opened.ready;
+      if (ready) {
+        await opened.page.waitForTimeout(1500);
+        for (const [x1, x2] of [[60, 300], [510, 750]]) {
+          await sandboxDragCopy(opened.page, [x1, 66], [x2, 66]);
+          clips.push(await readClipboard());
+        }
+      }
+      await opened.page.close();
+    } finally {
+      await worker.evaluate(() => { callHost = globalThis.__origCallHost; });
+    }
+    record('[sandbox] 같은 높이에 줄이 여럿이면 드래그한 쪽 줄을 선택·복사', ready && clips[0] === 'left one' && clips[1] === 'right one', JSON.stringify({ ready, clips }));
   }
   {
     // 이미지가 사라져 상자 방식 entry가 제거되면 서비스 워커의 토큰도 지움
