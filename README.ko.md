@@ -111,7 +111,8 @@ Chrome은 자동 시험하지 않습니다.
   도우미 종료), 이미지 주소별 결과 캐시(긴 `data:` 주소는 SHA-256 해시 키)와 동시 실행 제한(2개)이 있습니다.
 - **크기 제한**: [Chrome 문서](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)에 따르면
   도우미 → Chrome 메시지는 최대 1 MB, Chrome → 도우미 메시지는 최대 64 MiB입니다. 확장은 긴 변을 4096px 이하로,
-  base64 길이를 48 MiB 이하로 줄여 보냅니다. 도우미는 응답이 1,000,000바이트를 넘으면 단어별 상자를 빼고,
+  base64 길이를 48 MiB 이하로 줄여 보냅니다. 긴 변이 600px보다 작은 이미지는 글자가 너무 작아 잘못 읽거나 놓치므로
+  키워서(긴 변 1200px까지, 최대 4배) 보냅니다. 도우미는 응답이 1,000,000바이트를 넘으면 단어별 상자를 빼고,
   그래도 넘으면 오류를 돌려줍니다.
 - **도우미** (`host/main.swift`): Apple Vision(`VNRecognizeTextRequest`, 한국어·영어, 정확도 우선)으로 인식하고
   줄·단어 상자를 돌려줍니다. 메시지 형식은 [PROTOCOL.ko.md](PROTOCOL.ko.md).

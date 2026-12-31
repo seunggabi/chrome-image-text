@@ -598,6 +598,15 @@
       const d = fy < r.y ? r.y - fy : fy > r.y + r.h ? fy - r.y - r.h : 0;
       if (d < best) { best = d; li = i; }
     });
+    // 같은 높이에 줄 상자가 여럿이면(여러 단, host가 한 줄을 나눠 준 경우) 가로로 가장 가까운 것을 고릅니다.
+    // 같은 높이인지는 서비스 워커의 orderLines와 같은 기준으로 봅니다.
+    const row = entry.boxes[li];
+    best = Infinity;
+    entry.boxes.forEach((r, i) => {
+      if (Math.abs(r.y + r.h / 2 - row.y - row.h / 2) >= Math.min(r.h, row.h) / 2) return;
+      const d = fx < r.x ? r.x - fx : fx > r.x + r.w ? fx - r.x - r.w : 0;
+      if (d < best) { best = d; li = i; }
+    });
     const ws = entry.words[li];
     let wi = 0;
     best = Infinity;
